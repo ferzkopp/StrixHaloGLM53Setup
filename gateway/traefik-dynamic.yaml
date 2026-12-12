@@ -1,0 +1,56 @@
+# Traefik dynamic configuration (file provider, reloaded on change).
+#   /health      llama-server health, no key (503 while the model loads)
+#   /direct/...  llama-server without routing: the client's reasoning_effort is kept
+#   everything   vLLM Semantic Router, which picks the reasoning effort per request
+# Chat requests and responses on both API paths are copied to the chat archive.
+http:
+  routers:
+    health:
+      rule: Path(`/health`)
+      entryPoints: [web]
+      service: glm-direct
+      priority: 300
+    direct:
+      rule: PathPrefix(`/direct/`)
+      entryPoints: [web]
+      middlewares: [chat-archive, strip-direct]
+      service: glm-direct
+      priority: 200
+    routed:
+      rule: PathPrefix(`/`)
+      entryPoints: [web]
+      middlewares: [chat-archive]
+      service: semantic-router
+      priority: 1
+
+  middlewares:
+    strip-direct:
+      stripPrefix:
+        prefixes: [/direct]
+    chat-archive:
+      tap:
+        request:
+          service: chat-archiver
+          recordBody: true
+          maxRecordBodySize: 16777216
+          timeout: 5s
+        response:
+          service: chat-archiver
+          recordBody: true
+          # Streamed answers carry per-token SSE framing.
+          maxRecordBodySize: 33554432
+          timeout: 5s
+
+  services:
+    glm-direct:
+      loadBalancer:
+        servers:
+          - url: http://127.0.0.1:8001
+    semantic-router:
+      loadBalancer:
+        servers:
+          - url: http://127.0.0.1:8899
+    chat-archiver:
+      loadBalancer:
+        servers:
+          - url: http://127.0.0.1:8090

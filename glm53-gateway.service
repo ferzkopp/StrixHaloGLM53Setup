@@ -1,0 +1,17 @@
+[Unit]
+Description=GLM-5.3 gateway: Traefik, vLLM Semantic Router, OpenTelemetry chat archive
+Requires=docker.service
+Wants=network-online.target
+After=docker.service network-online.target glm53.service
+
+[Service]
+Type=simple
+WorkingDirectory=@GLM_DIR@/gateway
+ExecStart=@DOCKER@ compose --env-file gateway.env -f compose.yaml up --remove-orphans --no-color --pull never
+ExecStop=@DOCKER@ compose --env-file gateway.env -f compose.yaml down
+Restart=on-failure
+RestartSec=15
+TimeoutStopSec=90
+
+[Install]
+WantedBy=multi-user.target

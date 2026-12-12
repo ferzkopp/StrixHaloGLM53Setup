@@ -26,7 +26,10 @@ mkdir -p "$LOGDIR"
 # Inspect's HTTP client otherwise aborts (and retries) any request after 600 s;
 # max-effort answers at ~20 tok/s can take over an hour.
 export INSPECT_HTTP_REQUEST_TIMEOUT=${INSPECT_HTTP_REQUEST_TIMEOUT:-6000}
-export GLM_BASE_URL=${GLM_BASE_URL:-http://127.0.0.1:8000/v1}
+# llama-server directly (8001 behind the gateway), so the benchmark's own effort applies
+# and its traffic stays out of the chat archive.
+GLM_PORT=$(sed -n 's/^GLM_PORT=//p' "$GLM_DIR/server.env" 2>/dev/null)
+export GLM_BASE_URL=${GLM_BASE_URL:-http://127.0.0.1:${GLM_PORT:-8000}/v1}
 export GLM_API_KEY=${GLM_API_KEY:-$(cat "$GLM_DIR/api-key")}
 [ -f "$BENCH/judge.env" ] && set -a && . "$BENCH/judge.env" && set +a
 

@@ -1,0 +1,153 @@
+# vLLM Semantic Router v0.5 configuration for the GLM-5.3-Flash gateway.
+# Setup installs it as gateway/router/config.yaml in the install directory and keeps
+# a locally edited copy. The Router reloads most edits in place; listener changes
+# need `sudo -A systemctl restart glm53-gateway`.
+version: v0.5
+
+listeners:
+  - name: glm
+    address: 127.0.0.1
+    port: 8899
+    # 0s: long reasoning answers stream for many minutes.
+    timeout: 0s
+    api_key_files: [/run/secrets/api-key]
+    # Clients keep asking for glm-5.3-flash (or any other name); the listener
+    # routes every model name it does not list through vllm-sr/auto.
+    apis:
+      chat_completions:
+        models: [vllm-sr/auto]
+        unserved_models: {policy: route, route_to: vllm-sr/auto}
+      responses:
+        models: [vllm-sr/auto]
+        unserved_models: {policy: route, route_to: vllm-sr/auto}
+      messages:
+        models: [vllm-sr/auto]
+        unserved_models: {policy: route, route_to: vllm-sr/auto}
+
+providers:
+  defaults:
+    model: glm53-strix
+  models:
+    - name: glm53-strix
+      provider_model_id: glm-5.3-flash
+      api_format: chat_completions
+      description: GLM-5.3-Flash UD-IQ2_XXS on the local Strix Halo (llama.cpp, 256K context).
+      # llama-server passes a top-level reasoning_effort to GLM's chat template.
+      reasoning:
+        type: top_level_reasoning_effort
+        parameter: reasoning_effort
+        levels: [low, high, max]
+        default: low
+      backend_refs:
+        - name: strix-halo
+          endpoint: 127.0.0.1:8001
+          protocol: http
+          provider: openai-compatible
+          auth:
+            api_key_file: /run/secrets/api-key
+      context_window_size: 262144
+      max_output_tokens: 65536
+      capabilities: [chat, reasoning, tools, long-context]
+      modalities: {input: [text], output: [text]}
+
+    # Placeholders for additional model servers (for example an NVIDIA A4000 for
+    # vision). Uncomment, set the endpoint, and add a decision below that uses them.
+    # - name: vision-a4000
+    #   provider_model_id: qwen3-vl-8b
+    #   api_format: chat_completions
+    #   backend_refs:
+    #     - name: a4000
+    #       endpoint: 192.168.1.30:8000
+    #       protocol: http
+    #       provider: openai-compatible
+    #       auth: {api_key_file: /run/secrets/vision-api-key}
+    #   context_window_size: 32768
+    #   capabilities: [chat, vision]
+    #   modalities: {input: [text, image], output: [text]}
+
+recipes:
+  - name: glm
+    signals:
+      complexity:
+        - name: difficulty
+          description: Requests that need multi-step reasoning or careful synthesis.
+          labels: [hard]
+      # For the vision placeholder:
+      # input_modality:
+      #   - name: image_input
+      #     modality: image
+    decisions:
+      - name: hard-high-effort
+        description: Hard requests run GLM at reasoning effort high.
+        priority: 200
+        rules:
+          operator: AND
+          on_unknown: no_match
+          conditions:
+            - type: complexity
+              name: difficulty
+              label: hard
+        modelRefs:
+          - model: glm53-strix
+            use_reasoning: true
+            reasoning_effort: high
+      # - name: vision
+      #   description: Requests with images go to the vision server.
+      #   priority: 300
+      #   rules:
+      #     type: input_modality
+      #     name: image_input
+      #   modelRefs:
+      #     - model: vision-a4000
+      - name: default-low-effort
+        description: Everything else runs GLM at reasoning effort low.
+        priority: 1
+        rules:
+          operator: AND
+          conditions: []
+        modelRefs:
+          - model: glm53-strix
+            use_reasoning: true
+            reasoning_effort: low
+
+entrypoints:
+  - model_names: [vllm-sr/auto]
+    recipe: glm
+    default: true
+
+global:
+  router:
+    drain_timeout_seconds: 30
+    # LAN and tailnet are trusted: any client may request x-vsr-trace.
+    headers:
+      debug: any
+  services:
+    management_api:
+      bind_address: 127.0.0.1
+      port: 8898
+    observability:
+      tracing:
+        enabled: true
+        provider: opentelemetry
+        exporter:
+          type: otlp
+          endpoint: 127.0.0.1:4317
+          insecure: true
+        sampling:
+          type: probabilistic
+          rate: 1.0
+        resource:
+          service_name: semantic-router
+          deployment_environment: strix-halo
+      metrics:
+        enabled: true
+  model_catalog:
+    deployments:
+      # Vela 2.0 0.3B on the CPU: about 4 GiB, calibrated thresholds.
+      primary:
+        provider: model_runtime
+        artifact: vllm-sr/Vela-2.0-0.3B
+        device: cpu
+    system:
+      decision_model:
+        deployment: primary

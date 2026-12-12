@@ -3,23 +3,29 @@
 # API key, GTT boot settings, pinned model download, and systemd units (glm53 enabled
 # at boot). Only the serving files are copied there; the clone records the location in
 # its install-dir file for the benchmark scripts. Nothing is started before the reboot.
+# By default a Docker gateway (glm53-gateway) serves port 8000: Traefik, the vLLM
+# Semantic Router (reasoning effort per request) and an OpenTelemetry chat archive in
+# the log directory; llama-server then listens on 127.0.0.1:8001. --no-gateway serves
+# llama-server directly on port 8000 instead.
 # The API listens on all interfaces (LAN and Tailscale, API key required) unless
 # --local-only is given; an active ufw firewall gets matching port 8000 rules.
-# Usage: ./setup.sh [--dir DIR] [--local-only]   install (asks for DIR interactively)
+# Usage: ./setup.sh [--dir DIR] [--local-only] [--no-gateway] [--log-dir DIR]
 #        ./setup.sh --check                      read-only host prerequisite check
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")" && pwd)
 ARCHIVE=app-b13042-mix-589382b-linux-x64-rocm-gfx1151.tar.gz
 SHA256=d5f5032b877438015d6ece84cad99c53dc62c2921bdd5d43b4498a8e95a5bc62
 SERVING_FILES=(check-ready.py check-endpoint.py download-model.py install-services.sh
-  glm53.service glm53-download.service)
+  glm53.service glm53-download.service glm53-gateway.service)
+GATEWAY_FILES=(compose.yaml traefik-dynamic.yaml otelcol.yaml chat-archiver.py)
 MIN_FREE_GIB=110
 PORT=8000
+BACKEND_PORT=8001
 PRIVATE_RANGES=(10.0.0.0/8 172.16.0.0/12 192.168.0.0/16)
 if [ -d /data ]; then DEFAULT_DIR=/data/glm53; else DEFAULT_DIR=$ROOT; fi
 
 fail() { echo "Setup failed: $*" >&2; exit 1; }
-usage() { fail "Usage: $0 [--dir DIR] [--local-only] | --check"; }
+usage() { fail "Usage: $0 [--dir DIR] [--local-only] [--no-gateway] [--log-dir DIR] | --check"; }
 
 check_hardware() {
   [ "$(uname -m)" = x86_64 ] || fail "An x86_64 Strix Halo host is required."
@@ -74,6 +80,35 @@ prepare_dir() {
     fail "$TARGET must be owned and writable by $user, who will run the services."
 }
 
+prepare_log_dir() {
+  if [ -z "$LOG_DIR" ]; then
+    if [ -d /data ]; then LOG_DIR=/data/logs; else LOG_DIR=$TARGET/logs; fi
+  fi
+  LOG_DIR=$(realpath -m -- "${LOG_DIR/#\~/$HOME}")
+  [[ "$LOG_DIR" =~ ^/[A-Za-z0-9_./-]+$ && "$LOG_DIR" != / ]] ||
+    fail "Use an absolute log directory without spaces or special characters (got '$LOG_DIR')."
+  if [ ! -d "$LOG_DIR" ]; then
+    mkdir -p "$LOG_DIR" 2>/dev/null ||
+      sudo -A install -d -m 0755 -o "$(id -un)" -g "$(id -gn)" "$LOG_DIR"
+  fi
+  [ -w "$LOG_DIR" ] || fail "$LOG_DIR must be writable by $(id -un)."
+  mkdir -p "$LOG_DIR/otel"
+  echo "Log directory: $LOG_DIR (OpenTelemetry files in $LOG_DIR/otel)"
+}
+
+docker_cmd() {
+  if docker info >/dev/null 2>&1; then docker "$@"; else sudo -A docker "$@"; fi
+}
+
+install_docker() {
+  if command -v docker >/dev/null && docker compose version >/dev/null 2>&1; then
+    echo "Docker with the compose plugin is installed."
+  else
+    sudo -A apt-get install -y docker.io docker-compose-v2
+  fi
+  sudo -A systemctl enable --now docker
+}
+
 check_space() {
   local avail_kib present_kib=0
   [ ! -f "$TARGET/models/verified" ] || return 0
@@ -96,18 +131,65 @@ install_files() {
     elif ! cmp -s "$ROOT/server.env" "$TARGET/server.env"; then
       echo "Keeping the existing $TARGET/server.env; it differs from $ROOT/server.env."
     fi
+    if [ "$GATEWAY" = 1 ]; then
+      mkdir -p "$TARGET/gateway"
+      for file in "${GATEWAY_FILES[@]}"; do
+        install -m 0644 "$ROOT/gateway/$file" "$TARGET/gateway/$file"
+      done
+    fi
+  fi
+  if [ "$GATEWAY" = 1 ]; then
+    mkdir -p "$TARGET/gateway/router" "$TARGET/gateway/state/router-models" \
+      "$TARGET/gateway/state/router-data"
+    if [ ! -e "$TARGET/gateway/router/config.yaml" ]; then
+      install -m 0644 "$ROOT/gateway/router-config.yaml" "$TARGET/gateway/router/config.yaml"
+    elif ! cmp -s "$ROOT/gateway/router-config.yaml" "$TARGET/gateway/router/config.yaml"; then
+      echo "Keeping the existing $TARGET/gateway/router/config.yaml; it differs from" \
+        "$ROOT/gateway/router-config.yaml."
+    fi
   fi
   echo "$TARGET" > "$ROOT/install-dir"
+}
+
+set_env() {
+  if grep -q "^$1=" server.env; then
+    sed -i "s/^$1=.*/$1=$2/" server.env
+  else
+    echo "$1=$2" >> server.env
+  fi
 }
 
 set_listen_host() {
   local host=0.0.0.0
   [ "$LAN" = 1 ] || host=127.0.0.1
-  if grep -q '^GLM_HOST=' server.env; then
-    sed -i "s/^GLM_HOST=.*/GLM_HOST=$host/" server.env
+  if [ "$GATEWAY" = 1 ]; then
+    PUBLIC_HOST=$host
+    set_env GLM_HOST 127.0.0.1
+    set_env GLM_PORT "$BACKEND_PORT"
   else
-    echo "GLM_HOST=$host" >> server.env
+    set_env GLM_HOST "$host"
+    set_env GLM_PORT "$PORT"
   fi
+}
+
+configure_gateway() {
+  if [ "$GATEWAY" != 1 ]; then
+    if [ -f gateway/gateway.env ]; then
+      sudo -A systemctl disable --now glm53-gateway 2>/dev/null || true
+      rm -f gateway/gateway.env
+      echo "Gateway disabled; llama-server serves port $PORT directly after the restart."
+    fi
+    return 0
+  fi
+  cat > gateway/gateway.env <<EOF
+GLM_DIR=$TARGET
+GLM_LOG_DIR=$LOG_DIR
+GLM_UID=$(id -u)
+GLM_GID=$(id -g)
+GLM_PUBLIC_HOST=$PUBLIC_HOST
+EOF
+  echo "Pulling the pinned gateway images (Traefik, vLLM Semantic Router, OpenTelemetry Collector, Python)."
+  (cd gateway && docker_cmd compose --env-file gateway.env -f compose.yaml pull --quiet)
 }
 
 configure_firewall() {
@@ -133,6 +215,9 @@ PY
 
 TARGET=
 LAN=1
+GATEWAY=1
+LOG_DIR=
+PUBLIC_HOST=
 while [ $# -gt 0 ]; do
   case "$1" in
     --check)
@@ -146,7 +231,13 @@ while [ $# -gt 0 ]; do
       TARGET=$2
       shift 2
       ;;
+    --log-dir)
+      [ $# -ge 2 ] && [ -n "$2" ] || usage
+      LOG_DIR=$2
+      shift 2
+      ;;
     --local-only) LAN=0; shift ;;
+    --no-gateway) GATEWAY=0; shift ;;
     *) usage ;;
   esac
 done
@@ -159,6 +250,7 @@ command -v sudo >/dev/null || fail "sudo is required to install host prerequisit
 sudo -A apt-get update
 sudo -A apt-get install -y ca-certificates curl git python3 tar
 check_software
+[ "$GATEWAY" != 1 ] || install_docker
 # Keep the sudo timestamp alive during the long model download (no effect with askpass).
 while sudo -n -v 2>/dev/null; do sleep 60; done >/dev/null 2>&1 &
 SUDO_KEEPALIVE=$!
@@ -166,6 +258,7 @@ trap 'kill "$SUDO_KEEPALIVE" 2>/dev/null || true' EXIT
 
 prepare_dir
 check_space
+[ "$GATEWAY" != 1 ] || prepare_log_dir
 install_files
 
 cd "$TARGET"
@@ -189,6 +282,7 @@ fi
 chmod 600 api-key
 set_listen_host
 configure_firewall
+configure_gateway
 
 GTT_CONFIG=/etc/default/grub.d/99-glm53-gtt.cfg
 if [ -e "$GTT_CONFIG" ] && ! cmp -s "$ROOT/99-glm53-gtt.cfg" "$GTT_CONFIG"; then
@@ -207,6 +301,7 @@ fi
 
 GLM_DIR="$TARGET" ./install-services.sh
 sudo -A systemctl enable glm53
+[ "$GATEWAY" != 1 ] || sudo -A systemctl enable glm53-gateway
 if systemctl is-active --quiet glm53; then
   STATE="glm53 is enabled at boot and currently running; the reboot applies the updated units."
 else
@@ -217,6 +312,15 @@ if [ "$LAN" = 1 ]; then
 else
   ACCESS="reachable from localhost only (--local-only)"
 fi
+if [ "$GATEWAY" = 1 ]; then
+  SERVING="  - glm53-gateway starts Traefik on port $PORT, the vLLM Semantic Router (it downloads
+    its 1.2 GB decision model on first start) and the OpenTelemetry chat archive in
+    $LOG_DIR/otel. llama-server listens on 127.0.0.1:$BACKEND_PORT behind it.
+  - The API serves model glm-5.3-flash on port $PORT, $ACCESS;
+    /v1 picks the reasoning effort per request, /direct/v1 keeps the client's."
+else
+  SERVING="  - The API serves model glm-5.3-flash on port $PORT, $ACCESS."
+fi
 
 cat <<EOF
 
@@ -225,11 +329,11 @@ $STATE After a reboot:
   - The kernel applies the 120 GiB GTT ceiling.
   - glm53 starts automatically, checks GTT, free RAM and model files, then loads the
     model (about 75 seconds). /health returns 503 while loading and 200 when ready.
-  - The API serves model glm-5.3-flash on port $PORT, $ACCESS.
+$SERVING
     The key is in $TARGET/api-key; tuning settings are in $TARGET/server.env.
 After the reboot, test the endpoint and list its URLs with:
   python3 $TARGET/check-endpoint.py
-Logs: journalctl -u glm53 -f
+Logs: journalctl -u glm53 -f; journalctl -u glm53-gateway -f
 EOF
 if [ -t 0 ]; then
   read -r -p "Reboot now? [y/N] " answer || answer=

@@ -24,6 +24,12 @@ bench/fa-check/wiki.*.raw
 bench/fa-check/*.log
 runtime-help.txt
 
+# Gateway runtime state (setup.sh writes these in the install directory)
+gateway/gateway.env
+gateway/router/
+gateway/state/
+logs/
+
 # Transient
 *.next
 *.partial

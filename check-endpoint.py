@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
 """Post-reboot endpoint test: service state, health, authentication, a short chat
-completion, and reachability of the localhost, LAN and Tailscale URLs.
+completion, and reachability of the localhost, LAN and Tailscale URLs. With the gateway
+(gateway/gateway.env present) it also checks glm53-gateway, the routing decision, the
+unrouted /direct path and the OpenTelemetry chat archive.
 Usage: python3 check-endpoint.py [--wait SECONDS]   (default: wait up to 300 s for loading)
 """
 import argparse
 import ipaddress
 import json
+import secrets
 import shutil
 import subprocess
 import time
@@ -26,25 +29,48 @@ def report(ok, message):
         failures.append(message)
 
 
-def request(url, key=None, body=None, timeout=10):
+def request(url, key=None, body=None, timeout=10, with_headers=False):
     headers = {"Content-Type": "application/json"}
     if key:
         headers["Authorization"] = "Bearer " + key
     data = json.dumps(body).encode() if body is not None else None
     try:
         with urllib.request.urlopen(urllib.request.Request(url, data, headers), timeout=timeout) as r:
-            return r.status, r.read()
+            result = r.status, r.read(), r.headers
     except urllib.error.HTTPError as error:
-        return error.code, error.read()
+        result = error.code, error.read(), error.headers
     except (urllib.error.URLError, OSError) as error:
-        return None, str(getattr(error, "reason", error)).encode()
+        result = None, str(getattr(error, "reason", error)).encode(), {}
+    return result if with_headers else result[:2]
 
 
-def listen_host():
-    for line in (ROOT / "server.env").read_text().splitlines():
-        if line.startswith("GLM_HOST="):
-            return line.split("=", 1)[1].strip()
-    return "127.0.0.1"
+def read_env(path):
+    values = {}
+    if path.is_file():
+        for line in path.read_text().splitlines():
+            if "=" in line and not line.lstrip().startswith("#"):
+                name, value = line.split("=", 1)
+                values[name.strip()] = value.strip()
+    return values
+
+
+def wait_for(url, deadline, label):
+    while True:
+        status, _ = request(url)
+        if status == 200 or time.monotonic() >= deadline:
+            return status
+        print(f"       waiting for {label} (status: {status or 'no answer'})...", flush=True)
+        time.sleep(5)
+
+
+def find_archived(log_dir, marker, deadline):
+    while time.monotonic() < deadline:
+        for path in sorted(log_dir.glob("chat*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True)[:2]:
+            with path.open(errors="replace") as handle:
+                if any(marker in line for line in handle):
+                    return path
+        time.sleep(2)
+    return None
 
 
 def lan_addresses():
@@ -76,37 +102,49 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--wait", type=int, default=300, help="seconds to wait for model loading")
     args = parser.parse_args()
+    server = read_env(ROOT / "server.env")
+    gateway = read_env(ROOT / "gateway" / "gateway.env")
+    backend = f"http://127.0.0.1:{server.get('GLM_PORT', PORT)}"
     local = f"http://127.0.0.1:{PORT}"
+    host = gateway.get("GLM_PUBLIC_HOST") if gateway else server.get("GLM_HOST", "127.0.0.1")
 
-    state = subprocess.run(["systemctl", "is-active", "glm53"], capture_output=True, text=True)
-    report(state.stdout.strip() in ("active", "activating"),
-           f"glm53 service is {state.stdout.strip() or 'unknown'}")
+    units = ["glm53", "glm53-gateway"] if gateway else ["glm53"]
+    for unit in units:
+        state = subprocess.run(["systemctl", "is-active", unit], capture_output=True, text=True)
+        report(state.stdout.strip() in ("active", "activating"), f"{unit} service is {state.stdout.strip() or 'unknown'}")
 
     deadline = time.monotonic() + args.wait
-    while True:
-        status, _ = request(f"{local}/health")
-        if status == 200 or time.monotonic() >= deadline:
-            break
-        print(f"       waiting for the model to load (health: {status or 'no answer'})...", flush=True)
-        time.sleep(5)
-    report(status == 200, f"{local}/health answers {status or 'nothing'}")
+    status = wait_for(f"{backend}/health", deadline, "the model to load")
+    report(status == 200, f"{backend}/health (llama-server) answers {status or 'nothing'}")
     if status != 200:
         print("See: journalctl -u glm53 -n 50 --no-pager")
         return 1
+    if gateway:
+        # The router downloads its decision model on first start.
+        status = wait_for("http://127.0.0.1:8899/ready", max(deadline, time.monotonic() + 600), "the semantic router")
+        report(status == 200, f"semantic router /ready answers {status or 'nothing'}")
+        router_ok = status == 200
+        status, _ = request(f"{local}/health")
+        report(status == 200, f"{local}/health through Traefik answers {status or 'nothing'}")
+        if not router_ok or status != 200:
+            print("See: journalctl -u glm53-gateway -n 80 --no-pager")
+            return 1
 
     key = (ROOT / "api-key").read_text().strip()
     status, _ = request(f"{local}/v1/models")
     report(status == 401, f"request without API key is rejected ({status})")
-    status, body = request(f"{local}/v1/models", key=key)
+    models_url = f"{local}/direct/v1/models" if gateway else f"{local}/v1/models"
+    status, body = request(models_url, key=key)
     ids = [m.get("id") for m in json.loads(body).get("data", [])] if status == 200 else []
-    report(MODEL in ids, f"authenticated /v1/models lists {MODEL} ({status})")
+    report(MODEL in ids, f"authenticated {models_url} lists {MODEL} ({status})")
 
+    marker = "check-" + secrets.token_hex(6)
     started = time.monotonic()
-    status, body = request(f"{local}/v1/chat/completions", key=key, timeout=600, body={
+    status, body, headers = request(f"{local}/v1/chat/completions", key=key, timeout=600, with_headers=True, body={
         "model": MODEL,
-        "messages": [{"role": "user", "content": "What is 17 times 23? Answer with the number."}],
+        "messages": [{"role": "user", "content": f"What is 17 times 23? Answer with the number. ({marker})"}],
         "max_tokens": 1024,
-        "chat_template_kwargs": {"reasoning_effort": "low"},
+        "reasoning_effort": "low",
     })
     elapsed = time.monotonic() - started
     answer = ""
@@ -117,11 +155,16 @@ def main():
         if speed:
             print(f"       {elapsed:.1f} s, decode {speed:.1f} tokens/s")
     report("391" in answer, f"chat completion answers 17 x 23 = 391 ({status}: {answer.strip()[:60]!r})")
+    if gateway:
+        decision = headers.get("x-vsr-selected-decision")
+        report(bool(decision), f"semantic router chose decision {decision!r}")
+        log_dir = Path(gateway.get("GLM_LOG_DIR", "/data/logs")) / "otel"
+        path = find_archived(log_dir, marker, time.monotonic() + 30)
+        report(path is not None, f"chat archive recorded the exchange ({path or log_dir})")
 
-    host = listen_host()
     urls = [("localhost", f"{local}/v1")]
     if host == "127.0.0.1":
-        print("\nLAN and Tailscale access are disabled (GLM_HOST=127.0.0.1 in server.env).")
+        print("\nLAN and Tailscale access are disabled (local-only listen address).")
     else:
         urls += [(f"LAN ({name})", f"http://{ip}:{PORT}/v1") for name, ip in lan_addresses()]
         dns_name, tailscale_ips = tailscale_names()
@@ -139,6 +182,10 @@ def main():
         print(f"  {label:<24} {url}")
     print(f"API key file: {ROOT / 'api-key'}  (send as 'Authorization: Bearer <key>')")
     print(f"Example: curl -H \"Authorization: Bearer $(cat {ROOT / 'api-key'})\" {urls[-1][1]}/models")
+    if gateway:
+        print("Each /v1 URL routes the reasoning effort per request; replace /v1 with /direct/v1")
+        print("to keep the effort the client sends. Chat archive: "
+              f"{Path(gateway.get('GLM_LOG_DIR', '/data/logs')) / 'otel' / 'chat.jsonl'}")
     if host != "127.0.0.1":
         print("Remote URLs were tested from this host; client firewalls and routing may still differ.")
         print("LAN traffic is plain HTTP; prefer the Tailscale URL on untrusted networks.")

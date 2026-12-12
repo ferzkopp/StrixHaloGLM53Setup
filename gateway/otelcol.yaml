@@ -1,0 +1,68 @@
+# OpenTelemetry Collector: receives Traefik and Router telemetry (OTLP 4317/4318) and
+# the chat archive (OTLP/HTTP 4320), and writes size-bounded JSON files to /logs
+# (GLM_LOG_DIR/otel on the host). Each file rotates at max_megabytes and keeps
+# max_backups older files, so the archive never exceeds (1 + max_backups) x max_megabytes.
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 127.0.0.1:4317
+      http:
+        endpoint: 127.0.0.1:4318
+  otlp/chat:
+    protocols:
+      http:
+        endpoint: 127.0.0.1:4320
+        # One exchange can carry a 256K-token prompt plus a long answer.
+        max_request_body_size: 134217728
+
+processors:
+  memory_limiter:
+    check_interval: 1s
+    limit_mib: 640
+    spike_limit_mib: 160
+
+exporters:
+  # About 5 GiB: 10 files of 512 MiB.
+  file/chat:
+    path: /logs/chat.jsonl
+    rotation:
+      max_megabytes: 512
+      max_backups: 9
+  file/logs:
+    path: /logs/access.jsonl
+    rotation:
+      max_megabytes: 128
+      max_backups: 3
+  file/traces:
+    path: /logs/traces.jsonl
+    rotation:
+      max_megabytes: 128
+      max_backups: 3
+  file/metrics:
+    path: /logs/metrics.jsonl
+    rotation:
+      max_megabytes: 128
+      max_backups: 1
+
+service:
+  telemetry:
+    metrics:
+      level: none
+  pipelines:
+    logs/chat:
+      receivers: [otlp/chat]
+      processors: [memory_limiter]
+      exporters: [file/chat]
+    logs:
+      receivers: [otlp]
+      processors: [memory_limiter]
+      exporters: [file/logs]
+    traces:
+      receivers: [otlp]
+      processors: [memory_limiter]
+      exporters: [file/traces]
+    metrics:
+      receivers: [otlp]
+      processors: [memory_limiter]
+      exporters: [file/metrics]

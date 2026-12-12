@@ -1,0 +1,85 @@
+# GLM-5.3 gateway, run by glm53-gateway.service from the install directory's gateway/
+# folder with `docker compose --env-file gateway.env`. setup.sh writes gateway.env
+# (GLM_DIR, GLM_LOG_DIR, GLM_UID, GLM_GID, GLM_PUBLIC_HOST) and pulls these images.
+# All containers use the host network and run as the installation owner.
+#   :8000  Traefik (public)          :8001  llama-server (glm53.service, loopback)
+#   :8899  semantic router (loopback) :8898  router management API (loopback)
+#   :9190  router Prometheus metrics  :8090  chat archive (loopback)
+#   :4317/4318/4320  OpenTelemetry Collector (loopback)
+name: glm53-gateway
+
+services:
+  otel-collector:
+    image: otel/opentelemetry-collector-contrib:0.167.0@sha256:f563e1c93442c64c14b6922c9ec92ef611b74af509987e17014e685d64f2b8d0
+    network_mode: host
+    user: "${GLM_UID}:${GLM_GID}"
+    read_only: true
+    command: ["--config=/etc/otelcol/config.yaml"]
+    volumes:
+      - ./otelcol.yaml:/etc/otelcol/config.yaml:ro
+      - ${GLM_LOG_DIR}/otel:/logs
+    mem_limit: 768m
+    restart: unless-stopped
+
+  chat-archiver:
+    image: python:3.14-alpine@sha256:3b0500378d9f0ed11b79634d633a65757fca197f927cbdbe06999ca3dadd7880
+    network_mode: host
+    user: "${GLM_UID}:${GLM_GID}"
+    read_only: true
+    command: ["python3", "-u", "/app/chat-archiver.py"]
+    volumes:
+      - ./chat-archiver.py:/app/chat-archiver.py:ro
+    mem_limit: 1g
+    restart: unless-stopped
+
+  semantic-router:
+    image: ghcr.io/vllm-project/semantic-router/vllm-sr:v0.5.0@sha256:ec2ff450838e5caefbf97e1834319e12e740765f99296cda70a1f17b7fd07c28
+    network_mode: host
+    user: "${GLM_UID}:${GLM_GID}"
+    read_only: true
+    # The image entrypoint adds --config=/app/config/config.yaml.
+    command: ["-gateway=standalone"]
+    environment:
+      HOME: /tmp
+      HF_HOME: /app/models/hf
+    tmpfs:
+      - /tmp:rw,mode=1777
+    volumes:
+      - ./router:/app/config
+      - ./state/router-models:/app/models
+      - ./state/router-data:/var/lib/vsr
+      - ${GLM_DIR}/api-key:/run/secrets/api-key:ro
+    # Vela 2.0 0.3B on the CPU uses about 3.5 GiB.
+    mem_limit: 6g
+    memswap_limit: 6g
+    stop_grace_period: 40s
+    restart: unless-stopped
+
+  traefik:
+    image: traefik:v3.8.2@sha256:72627d0bb6cf903d5bf83bc5c7ed623172b1d1abc3dd750cc00fb8f6890fe531
+    network_mode: host
+    user: "${GLM_UID}:${GLM_GID}"
+    read_only: true
+    # OpenTelemetry resource detection fails without USER for a non-root UID.
+    environment:
+      USER: glm53
+    command:
+      - --global.checkNewVersion=false
+      - --global.sendAnonymousUsage=false
+      - --log.level=INFO
+      - --entryPoints.web.address=${GLM_PUBLIC_HOST}:8000
+      - --entryPoints.web.transport.respondingTimeouts.readTimeout=600s
+      - --entryPoints.web.transport.respondingTimeouts.idleTimeout=600s
+      - --providers.file.filename=/etc/traefik/dynamic.yaml
+      - --providers.file.watch=true
+      - --experimental.otlpLogs=true
+      - --accessLog.otlp.http.endpoint=http://127.0.0.1:4318/v1/logs
+      - --tracing.serviceName=traefik
+      - --tracing.otlp.http.endpoint=http://127.0.0.1:4318/v1/traces
+      - --metrics.otlp.http.endpoint=http://127.0.0.1:4318/v1/metrics
+    volumes:
+      - ./traefik-dynamic.yaml:/etc/traefik/dynamic.yaml:ro
+    # Tap records hold up to 48 MiB of body per exchange in memory.
+    mem_limit: 1g
+    depends_on: [chat-archiver, semantic-router, otel-collector]
+    restart: unless-stopped

@@ -1,5 +1,55 @@
 # GLM-5.3-Flash on Strix Halo
 
+A reproducible, single-box setup that serves **GLM-5.3-Flash** (2-bit `UD-IQ2_XXS`
+quant, 256K context, MTP speculative decoding) from an **AMD Strix Halo** machine with
+128 GB of unified memory, as an authenticated OpenAI-compatible API for the LAN and a
+Tailscale tailnet.
+
+- **One script installs everything** (`setup.sh`): the pinned llama.cpp ROCm runtime,
+  the checksummed model, GTT kernel settings, an API key and systemd services that
+  start at boot.
+- **Gateway** (optional, on by default): Traefik in front, the
+  [vLLM Semantic Router](https://vllm-sr.ai/) choosing GLM's reasoning effort per
+  request with a small CPU classifier, and an OpenTelemetry chat archive of every
+  request and response, size-bounded on disk.
+- **Clients**: any OpenAI-compatible client, including GitHub Copilot in VS Code
+  (see [GitHub Copilot in VS Code](#github-copilot-in-vs-code)).
+- **Measured**: decode about 20–28 tokens/s, and a quality benchmark suite with results
+  compared against published scores (see [Quality benchmark](#quality-benchmark)).
+
+```mermaid
+flowchart LR
+    subgraph clients["Clients (LAN / Tailscale)"]
+        copilot["VS Code Copilot"]
+        apps["OpenAI-compatible apps"]
+    end
+
+    subgraph box["Strix Halo, 128 GB unified memory"]
+        subgraph gw["glm53-gateway (Docker)"]
+            traefik["Traefik :8000"]
+            router["vLLM Semantic Router :8899<br/>Vela 2.0 0.3B on CPU<br/>reasoning effort low / high"]
+            archiver["Chat archiver"]
+            otel["OpenTelemetry Collector"]
+        end
+        llama["glm53: llama-server :8001<br/>GLM-5.3-Flash UD-IQ2_XXS on the iGPU (ROCm)<br/>256K context, MTP"]
+        logs[("/data/logs/otel<br/>chat, traces, access, metrics")]
+    end
+
+    copilot -->|"/v1 + API key"| traefik
+    apps -->|"/v1 or /direct/v1"| traefik
+    traefik -->|"/v1"| router
+    traefik -->|"/direct/v1, /health"| llama
+    router -->|"reasoning_effort"| llama
+    traefik -. "tap: request + response" .-> archiver
+    archiver -->|"OTLP GenAI events"| otel
+    traefik -. "traces, access logs" .-> otel
+    router -. traces .-> otel
+    otel --> logs
+```
+
+With `--no-gateway`, llama-server listens on port 8000 directly and the Docker part is
+not installed.
+
 | | |
 |---|---|
 | Runtime | Unsloth `b13042-mix-589382b`, `linux-x64-rocm-gfx1151` |
@@ -74,24 +124,33 @@ sudo -v
 ./setup.sh
 ```
 
+Options: `--local-only` (loopback only), `--no-gateway` (llama-server serves port 8000
+directly, without routing or archive, and nothing is installed with Docker) and `--log-dir DIR` (default
+`/data/logs` when `/data` exists, otherwise `logs/` in the install directory).
+
 `setup.sh` performs these steps, in order:
 
-1. Installs `ca-certificates`, `curl`, `git`, `python3` and `tar` through apt.
+1. Installs `ca-certificates`, `curl`, `git`, `python3` and `tar` through apt, and for the
+   gateway `docker.io` and `docker-compose-v2` unless Docker with the compose plugin is
+   already installed.
 2. Copies the serving files (`check-ready.py`, `check-endpoint.py`, `download-model.py`,
-   `install-services.sh`, the unit templates and `server.env`) into the install
-   directory. It records that directory in the clone's `install-dir` file, which the
-   benchmark scripts read.
+   `install-services.sh`, the unit templates, `server.env` and the `gateway/` files) into
+   the install directory. It records that directory in the clone's `install-dir` file,
+   which the benchmark scripts read.
 3. Downloads the pinned runtime, verifies its SHA256 and extracts it to `runtime/`.
 4. Generates a fresh API key (`api-key`, mode 0600).
-5. Sets the listen address: `GLM_HOST=0.0.0.0` in `server.env`, or `127.0.0.1` with
-   `--local-only`. If ufw is active, it allows port 8000 from the private LAN ranges
-   and on `tailscale0` (see [Network access](#network-access)).
-6. Installs the GTT drop-in and runs `update-grub`.
-7. Downloads all four pinned model shards into `models/`. Partial files resume, and
+5. Sets the listen addresses. With the gateway, llama-server listens on `127.0.0.1:8001`
+   and Traefik on port 8000 of all interfaces (`127.0.0.1` with `--local-only`); without
+   it, llama-server listens on port 8000 itself. If ufw is active, it allows port 8000
+   from the private LAN ranges and on `tailscale0` (see [Network access](#network-access)).
+6. Writes `gateway/gateway.env` and pulls the pinned gateway images (see
+   [Gateway](#gateway-semantic-routing-and-chat-archive)).
+7. Installs the GTT drop-in and runs `update-grub`.
+8. Downloads all four pinned model shards into `models/`. Partial files resume, and
    each shard's SHA256 is verified.
-8. Installs the systemd units for the install directory and its owner and enables
-   `glm53` at boot.
-9. Summarizes what to expect after the reboot and offers to reboot.
+9. Installs the systemd units for the install directory and its owner and enables
+   `glm53` and `glm53-gateway` at boot.
+10. Summarizes what to expect after the reboot and offers to reboot.
 
 Model download can take an hour or more depending on the connection. If it is
 interrupted, rerun `./setup.sh` with the same directory to resume. Do not reboot
@@ -99,8 +158,9 @@ until setup completes. `glm53-download` is installed for manual recovery but
 deliberately **not enabled at boot**, so a large download cannot block startup.
 
 `setup.sh` can be rerun with the same directory. It refreshes the scripts and units,
-preserves an existing nonempty API key and a locally edited `server.env` (except
-`GLM_HOST`), and verifies a cached runtime archive. It skips an already verified
+preserves an existing nonempty API key, a locally edited `server.env` (except
+`GLM_HOST` and `GLM_PORT`) and a locally edited router configuration, and verifies a
+cached runtime archive. It skips an already verified
 model revision and refuses to overwrite a conflicting GTT drop-in.
 Python 3.11 or newer is required. For sudo prompts, the scripts use sudo's askpass
 mechanism (`sudo -A`). Configure `SUDO_ASKPASS` for your environment, or authorize
@@ -110,8 +170,9 @@ during the download.
 The GTT drop-in sets a **120 GiB ceiling**, not a reservation. It assumes 4 KiB
 pages and requires a reboot. The inference service has a 116 GiB cgroup cap,
 no swap, and runs as the folder owner with the `render` and `video` supplementary
-groups. Base setup makes no sudoers or Docker changes. Network changes are limited to
-the listen address and, only when ufw is already active, the port 8000 rules above.
+groups. Base setup makes no sudoers changes; the gateway uses Docker (installed if
+missing), and its containers run as the folder owner. Network changes are limited to
+the listen addresses and, only when ufw is already active, the port 8000 rules above.
 
 ### Verify after reboot
 
@@ -119,11 +180,13 @@ the listen address and, only when ufw is already active, the port 8000 rules abo
 python3 /data/glm53/check-endpoint.py   # use your install directory
 ```
 
-`check-endpoint.py` checks that `glm53` is running and waits up to 300 seconds
-(`--wait`) for the model to load. It then checks that unauthenticated requests are
-rejected, that the authenticated model list includes `glm-5.3-flash`, and that a
-short chat completion returns the right answer. It tests `/health` on every LAN and
-Tailscale address and prints all endpoint URLs:
+`check-endpoint.py` checks that `glm53` (and `glm53-gateway`) is running and waits up
+to 300 seconds (`--wait`) for the model to load; on the first boot with the gateway it
+also waits for the router to download its decision model. It then checks that
+unauthenticated requests are rejected, that the model list includes `glm-5.3-flash`,
+and that a short chat completion returns the right answer. With the gateway it also
+checks that the router chose a decision and that the exchange reached the chat archive.
+It tests `/health` on every LAN and Tailscale address and prints all endpoint URLs:
 
 ```text
 Endpoint URLs (OpenAI-compatible, model glm-5.3-flash):
@@ -201,25 +264,115 @@ journalctl -u glm53-download -f
 du -h /data/glm53/models/UD-IQ2_XXS   # your install directory
 ```
 
+## Gateway: semantic routing and chat archive
+
+```text
+clients ──► Traefik :8000 ──tap──► chat archive ──► OTel Collector ──► /data/logs/otel/*.jsonl
+              │  /v1/...        ► vLLM Semantic Router :8899 ─┐  (Vela 2.0 0.3B on CPU)
+              │  /direct/v1/... ────────────────────────────── ├─► llama-server 127.0.0.1:8001
+              └  /health        ─────────────────────────────── ┘
+```
+
+`glm53-gateway.service` runs `docker compose` in `gateway/` of the install directory,
+after `glm53`. All containers use the host network, run as the folder owner with
+read-only root filesystems and memory limits, and use pinned image digests:
+
+| Container | Image | Role | Memory (measured) |
+|---|---|---|---|
+| traefik | `traefik:v3.8.2` | Entry point on port 8000; the `tap` middleware copies chat requests and responses to the archive | ~25 MiB |
+| semantic-router | `vllm-sr:v0.5.0` | Checks the API key and picks GLM's `reasoning_effort` per request | ~2.2–3.5 GiB |
+| chat-archiver | `python:3.14-alpine` | `gateway/chat-archiver.py`: pairs request and response, rebuilds streamed answers, drops credentials | ~20 MiB |
+| otel-collector | `opentelemetry-collector-contrib:0.167.0` | Writes size-bounded OTLP JSON files | ~50 MiB |
+
+The whole gateway uses about 2.5–4 GiB of the roughly 13 GiB left after GLM loads.
+
+**Semantic routing.** The router's decision model, Vela 2.0 0.3B, runs on the CPU and
+answers in about 40 ms. It is downloaded (1.2 GB) on the first start into
+`gateway/state/router-models`. The recipe in `gateway/router/config.yaml`:
+
+| Decision | When | GLM `reasoning_effort` |
+|---|---|---|
+| `hard-high-effort` | complexity signal says `hard` | `high` |
+| `default-low-effort` | everything else | `low` |
+
+- Clients keep using model `glm-5.3-flash`; the listener routes every model name through
+  the recipe (`vllm-sr/auto`). The decision overrides any effort the client sends.
+- Responses carry `x-vsr-selected-decision`; send `x-vsr-debug: true` to also get
+  `x-vsr-trace` with the matched signals and confidence.
+- `/direct/v1` bypasses the router and keeps the client's `reasoning_effort` (for example
+  `max`). The benchmark scripts call llama-server on `127.0.0.1:8001` directly.
+- The configuration contains commented placeholders for additional model servers (for
+  example a vision model on another GPU) and an image-input decision. Edit
+  `gateway/router/config.yaml`; the router reloads it, and listener changes need
+  `sudo -A systemctl restart glm53-gateway`. Setup keeps an edited copy.
+
+**Observability.** Files in `/data/logs/otel` (your `--log-dir`), OTLP JSON, one batch per line:
+
+| File | Content | Size bound |
+|---|---|---|
+| `chat.jsonl` | One `gen_ai.client.inference.operation.details` log record per chat exchange: input messages, output messages with reasoning and tool calls, tool definitions, token usage, llama.cpp timings, routing decision, status and duration | 10 × 512 MiB (5 GiB) |
+| `traces.jsonl` | Traefik and router spans (signal evaluation, decision, upstream request) | 4 × 128 MiB |
+| `access.jsonl` | Traefik access logs (no headers) | 4 × 128 MiB |
+| `metrics.jsonl` | Traefik metrics | 2 × 128 MiB |
+
+- Each chat record has the trace ID of its Traefik and router spans, so it can be
+  joined with `traces.jsonl`.
+- Messages follow the GenAI semantic conventions (`role`, `parts` with `text`,
+  `reasoning`, `tool_call` and `tool_call_response`). Requests to other APIs
+  (`/v1/responses`, `/v1/messages`) keep the request body as sent.
+- `Authorization` and other credential headers are never stored.
+- Bodies above 16 MiB (request) or 32 MiB (response) are cut, and the record is marked
+  `vsr.*.body_truncated`.
+- The archive holds full prompts and answers: treat `/data/logs` as confidential.
+
+List the last archived exchanges:
+
+```bash
+python3 - <<'PY'
+import json
+for line in open("/data/logs/otel/chat.jsonl").readlines()[-5:]:
+    for rl in json.loads(line)["resourceLogs"]:
+        for sl in rl["scopeLogs"]:
+            for r in sl["logRecords"]:
+                a = {x["key"]: list(x["value"].values())[0] for x in r["attributes"]}
+                print(a.get("vsr.selected_decision"), a.get("gen_ai.usage.output_tokens"),
+                      str(a.get("gen_ai.output.messages"))[:120])
+PY
+```
+
+Gateway control:
+
+```bash
+journalctl -u glm53-gateway -f
+sudo -A systemctl restart glm53-gateway
+cd /data/glm53/gateway && docker compose --env-file gateway.env ps   # your install directory
+```
+
+The router's Prometheus metrics listen on port 9190 of all interfaces (no key); its
+management API listens on `127.0.0.1:8898`.
+
 ## API
 
 | | |
 |---|---|
-| Endpoint | `http://<host>:8000/v1`, where `<host>` is `127.0.0.1`, a LAN address or the Tailscale name/address (`check-endpoint.py` lists them) |
-| Model ID | `glm-5.3-flash` |
+| Endpoint | `http://<host>:8000/v1`, where `<host>` is `127.0.0.1`, a LAN address or the Tailscale name/address (`check-endpoint.py` lists them). With the gateway, `/v1` is routed and `/direct/v1` is not. |
+| Model ID | `glm-5.3-flash` (the routed `/v1/models` lists `vllm-sr/auto`; both names work) |
 | Key file | `api-key` in the install directory (mode 0600; never commit or share it) |
 | Auth header | `Authorization: Bearer <key>` |
 
 - `/health` answers without a key; all other endpoints return 401 without a valid key.
-- `reasoning_effort` accepts only `low`, `high` and `max`. Any other value, such as `medium`, becomes `max`, which the model also uses by default.
+- `reasoning_effort` accepts only `low`, `high` and `max`, either top level or in
+  `chat_template_kwargs`. Any other value, such as `medium`, becomes `max`. Without one,
+  llama-server uses `low` (`--reasoning-effort low` in `glm53.service`). On the routed
+  `/v1` path, the router's decision replaces the client's value.
 - For plain chat clients, pass `clear_thinking=true` so earlier reasoning isn't kept in the context.
 
 ### Network access
 
-- By default the server listens on **all IPv4 interfaces** (`GLM_HOST=0.0.0.0` in `server.env`). It is reachable from the LAN and, if the host is on a tailnet, at `http://<host>.<tailnet>.ts.net:8000/v1` or its `100.x` address. Tailscale configuration is not changed.
+- By default the API listens on **all IPv4 interfaces** (Traefik on port 8000; without the gateway, `GLM_HOST=0.0.0.0` in `server.env`). It is reachable from the LAN and, if the host is on a tailnet, at `http://<host>.<tailnet>.ts.net:8000/v1` or its `100.x` address. Tailscale configuration is not changed.
 - Every API request still needs the key. LAN traffic is **plain HTTP**, so anyone on the LAN who can observe it can read the key and prompts. Use the Tailscale URL, which is WireGuard-encrypted, or an SSH tunnel on networks you do not trust.
 - If ufw is active during setup, it allows TCP port 8000 from `10.0.0.0/8`, `172.16.0.0/12` and `192.168.0.0/16`, and on `tailscale0`. Rules are tagged with the comment `glm53`. If ufw is inactive, nothing is changed. Setup warns when the host has a public IPv4 address and no active ufw firewall.
-- For loopback only, rerun `./setup.sh --dir <install directory> --local-only` and reboot (or restart `glm53`). You can also set `GLM_HOST=127.0.0.1` in `server.env` and restart. Remote access then needs an SSH tunnel, for example `ssh -N -L 8000:127.0.0.1:8000 <ssh-host>`.
+- For loopback only, rerun `./setup.sh --dir <install directory> --local-only` and reboot (or restart `glm53` and `glm53-gateway`). Remote access then needs an SSH tunnel, for example `ssh -N -L 8000:127.0.0.1:8000 <ssh-host>`.
 
 Local authenticated test that doesn't print the key (run from the install directory):
 
@@ -231,22 +384,83 @@ data = json.dumps({
     "model": "glm-5.3-flash",
     "messages": [{"role": "user", "content": "What is 17 times 23?"}],
     "max_tokens": 128,
-    "chat_template_kwargs": {"reasoning_effort": "low"}
+    "reasoning_effort": "low"
 }).encode()
 request = urllib.request.Request(
-    "http://127.0.0.1:8000/v1/chat/completions", data=data,
+    "http://127.0.0.1:8000/direct/v1/chat/completions", data=data,   # /v1 without the gateway
     headers={"Authorization": "Bearer " + key, "Content-Type": "application/json"})
 with urllib.request.urlopen(request, timeout=300) as response:
     print(response.read().decode())
 PY
 ```
 
+### GitHub Copilot in VS Code
+
+VS Code can add the server to the Copilot model picker as a custom
+OpenAI-compatible endpoint. This was tested with Copilot Chat in agent mode.
+
+1. Run `python3 /data/glm53/check-endpoint.py` and pick a URL from its list.
+   On untrusted networks, use the Tailscale URL rather than the plain-HTTP LAN URL.
+2. In VS Code, press `Ctrl+Shift+P` and run **Chat: Manage Language Models**.
+3. Choose **Add Models** → **Custom Endpoint**, then **Chat Completions**.
+4. Enter:
+   - **URL:** the endpoint URL with `/chat/completions` appended, for example
+     `http://<tailscale-ip>:8000/v1/chat/completions`
+   - **API key:** the content of `api-key` in the install directory. VS Code keeps it in
+     its secret storage, so the configuration refers only to `${input:...}`.
+   - **Model ID:** `glm-5.3-flash`, exactly as `/v1/models` lists it
+   - **Tool calling:** on, because agent mode needs it. llama-server supports tools with `--jinja`.
+   - **Vision:** off; no image projector is loaded.
+   - **Context limits:** input plus output must fit the server's `GLM_CTX`
+     (262144 by default); see below.
+5. Select **GLM-5.3 Flash** in the chat model picker. To check that requests arrive, run
+   `journalctl -u glm53 -f`, or look at the newest records in `/data/logs/otel/chat.jsonl`.
+
+The resulting entry should look like this. Replace the placeholders, keep the
+`apiKey` reference that VS Code generated, and never paste the key itself:
+
+```json
+{
+  "name": "GLM-5.3 Flash (Strix Halo)",
+  "vendor": "customendpoint",
+  "apiKey": "${input:chat.lm.secret.<generated-id>}",
+  "apiType": "chat-completions",
+  "models": [
+    {
+      "id": "glm-5.3-flash",
+      "name": "GLM-5.3 Flash",
+      "url": "http://<tailscale-ip>:8000/v1/chat/completions",
+      "toolCalling": true,
+      "vision": false,
+      "maxInputTokens": 196608,
+      "maxOutputTokens": 65536
+    }
+  ]
+}
+```
+
+- **Output limit, 64K:** reasoning tokens count against the output limit. At high effort
+  GLM can think for tens of thousands of tokens: with a 32K cap, 7 of 40 GPQA answers
+  were cut off. A cut-off answer is lost, while a large limit costs nothing until it is used.
+  At about 20 t/s, 64K tokens is the most one answer can practically take (about 55 minutes).
+- **Input limit, 192K:** `maxInputTokens + maxOutputTokens` equals the 256K context. The
+  input limit decides when Copilot compacts the conversation. Prefill is slow at depth
+  (about 73 t/s at 50K), so long conversations rely on the prompt cache, which reuses
+  the unchanged prefix of the previous request. A lower value, such as 131072, makes
+  Copilot compact sooner and keeps uncached prefills shorter.
+- If you change `GLM_CTX`, update both values.
+- There is one slot. Parallel requests, such as a benchmark run, queue behind each other.
+- With the gateway, the router chooses the effort per request (`low`, or `high` for hard
+  requests). Use the URL with `/direct/v1/chat/completions` to keep the server default
+  `low` for every request. Every Copilot exchange through port 8000 is archived.
+
 ## Tuning
 
 Edit `server.env` in the install directory, then run `sudo -A systemctl restart glm53`.
-Rerunning setup keeps your edits, except that it sets `GLM_HOST`.
+Rerunning setup keeps your edits, except that it sets `GLM_HOST` and `GLM_PORT`.
 
-- `GLM_HOST` is the listen address: `0.0.0.0` for LAN and Tailscale, or `127.0.0.1` for local only.
+- `GLM_HOST` and `GLM_PORT` are llama-server's listen address: `127.0.0.1:8001` behind
+  the gateway; without it, `0.0.0.0:8000` for LAN and Tailscale or `127.0.0.1:8000` for local only.
 - `GLM_SPEC_TYPE=none` disables MTP. It saves about 4.2 GiB, but decode is about 27% slower.
 - `GLM_DRAFT_MAX=3` was the measured optimum; n=2 is slightly better at depth.
 - `GLM_CTX=524288` was validated without MTP (GTT 102.5 GiB), but not with MTP.
@@ -399,15 +613,17 @@ original installation. The original installation is not needed to use it.
 | `models/` (95 GB) | `./setup.sh` (or `python3 download-model.py` in the install directory): pinned revision, checks size and SHA256 per shard. |
 | `api-key` | `./setup.sh` generates a fresh key with mode 0600 in the install directory. |
 | `install-dir` | `./setup.sh` records the install directory in the clone for the benchmark scripts. |
+| `gateway/gateway.env`, `gateway/router/`, `gateway/state/` (router model cache, about 1.2 GB) | `./setup.sh` writes the env file and router configuration; the router downloads its model on first start. |
+| `logs/` and the log directory | Written by the gateway at runtime; contains full prompts and answers. |
 | `bench/inspect_evals/` and the virtual environments | `bench/setup.sh` (Inspect Evals at a pinned commit, Copilot SDK adapter). |
 | `bench/judge.env`, `bench/copilot-judge/github-token` | Copy `bench/judge.env.example`; create a fine-grained PAT with "Copilot Requests" (mode 600). |
 | Raw benchmark logs (`*.eval`) | Not published: they contain benchmark questions (GPQA asks that its items stay offline). Only `bench/logs/*/summary.md` is included. |
 | Flash-attention dataset and logs | Supply WikiText-2 as described above; rerun `bench/fa-check/run.sh`. |
 
-`glm53.service` and `glm53-download.service` are systemd templates.
+`glm53.service`, `glm53-download.service` and `glm53-gateway.service` are systemd templates.
 `./install-services.sh --print` previews their rendered form without changing the
 system. Setup renders them for the install directory, reloads systemd and enables
-`glm53`; it does not start them before the reboot. To move an installation, rerun
+`glm53` and `glm53-gateway`; it does not start them before the reboot. To move an installation, rerun
 `./setup.sh --dir <new directory>`. Base system configuration is limited to
 `/etc/default/grub.d/99-glm53-gtt.cfg` followed by `update-grub`, plus the `glm53`
 ufw rules if ufw is active. Review the scripts before granting sudo access.
@@ -421,10 +637,15 @@ licenses and access terms; they are fetched from upstream, not redistributed.
 ## Rollback
 
 ```bash
-sudo -A systemctl disable --now glm53
+sudo -A systemctl disable --now glm53-gateway glm53
 sudo -A systemctl stop glm53-download
-sudo -A rm -f /etc/systemd/system/glm53.service /etc/systemd/system/glm53-download.service
+sudo -A rm -f /etc/systemd/system/glm53.service /etc/systemd/system/glm53-download.service \
+  /etc/systemd/system/glm53-gateway.service
 sudo -A systemctl daemon-reload
+
+# Gateway images (optional)
+docker image rm traefik:v3.8.2 ghcr.io/vllm-project/semantic-router/vllm-sr:v0.5.0 \
+  otel/opentelemetry-collector-contrib:0.167.0 python:3.14-alpine
 
 # GTT settings
 sudo -A rm /etc/default/grub.d/99-glm53-gtt.cfg
@@ -435,8 +656,10 @@ sudo -A update-grub
 sudo -A ufw status numbered   # delete the rules commented "glm53" with: sudo -A ufw delete <n>
 ```
 
-Downloaded files and your API key remain in the install directory until you remove them.
+Downloaded files, the chat archive in the log directory and your API key remain until you remove them.
 Installed software packages are not uninstalled by these steps.
+To keep GLM but drop the gateway, rerun `./setup.sh --dir <install directory> --no-gateway`
+and reboot.
 
 ## References
 
@@ -446,3 +669,6 @@ Installed software packages are not uninstalled by these steps.
 - <https://github.com/unslothai/llama.cpp/releases/tag/b13042-mix-589382b>
 - <https://huggingface.co/zai-org/GLM-5.3-Flash> (official recommended settings)
 - <https://unsloth.ai/docs/models/glm-5.3-flash> (quant quality, MTP notes)
+- <https://vllm-sr.ai/docs/intro/> (vLLM Semantic Router)
+- <https://doc.traefik.io/traefik/reference/routing-configuration/http/middlewares/tap/> (Traefik tap middleware)
+- <https://opentelemetry.io/docs/specs/semconv/gen-ai/> (GenAI semantic conventions)
