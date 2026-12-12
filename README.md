@@ -1,86 +1,84 @@
 # GLM-5.3-Flash on Strix Halo
 
-A reproducible, single-box setup that serves **GLM-5.3-Flash** (2-bit `UD-IQ2_XXS`
-quant, 256K context, MTP speculative decoding) from an **AMD Strix Halo** machine with
-128 GB of unified memory, as an authenticated OpenAI-compatible API for the LAN and a
-Tailscale tailnet.
+A reproducible setup serving **GLM-5.3-Flash** (2-bit `UD-IQ2_XXS`, 256K context,
+MTP speculative decoding) on an **AMD Strix Halo with 128 GB unified memory**.
+It provides an authenticated OpenAI-compatible API over LAN or Tailscale.
 
 - **One script installs everything** (`setup.sh`): the pinned llama.cpp ROCm runtime,
   the checksummed model, GTT kernel settings, an API key and systemd services that
   start at boot.
-- **Gateway** (optional, on by default): Traefik in front, the
-  [vLLM Semantic Router](https://vllm-sr.ai/) choosing GLM's reasoning effort per
-  request with a small CPU classifier, and an OpenTelemetry chat archive of every
-  request and response, size-bounded on disk.
+- **Gateway** (optional, enabled by default): Traefik, a
+  [vLLM Semantic Router](https://vllm-sr.ai/) CPU classifier that selects reasoning
+  effort, and a size-bounded OpenTelemetry archive of chat requests and responses.
 - **Clients**: any OpenAI-compatible client, including GitHub Copilot in VS Code
   (see [GitHub Copilot in VS Code](#github-copilot-in-vs-code)).
 - **Measured**: decode about 20–28 tokens/s, and a quality benchmark suite with results
   compared against published scores (see [Quality benchmark](#quality-benchmark)).
 
 ```mermaid
-flowchart LR
-    subgraph clients["Clients (LAN / Tailscale)"]
-        copilot["VS Code Copilot"]
-        apps["OpenAI-compatible apps"]
-    end
+%%{init: {"flowchart": {"curve": "linear", "nodeSpacing": 30, "rankSpacing": 35}}}%%
+flowchart TB
+    clients["Clients (LAN / Tailscale)<br/>VS Code Copilot<br/>OpenAI-compatible apps"]
+    traefik["Traefik :8000<br/>Public API"]
+    router["vLLM Semantic Router<br/>:8899 - Vela 2.0 0.3B (CPU)"]
+    archiver["Chat archiver :8090"]
+    otel["OpenTelemetry<br/>Collector"]
+    llama["llama-server :8001<br/>GLM-5.3-Flash UD-IQ2_XXS<br/>ROCm iGPU - 256K - MTP"]
+    logs[("/data/logs/otel<br/>Rotating JSONL files")]
 
-    subgraph box["Strix Halo, 128 GB unified memory"]
-        subgraph gw["glm53-gateway (Docker)"]
-            traefik["Traefik :8000"]
-            router["vLLM Semantic Router :8899<br/>Vela 2.0 0.3B on CPU<br/>reasoning effort low / high"]
-            archiver["Chat archiver"]
-            otel["OpenTelemetry Collector"]
-        end
-        llama["glm53: llama-server :8001<br/>GLM-5.3-Flash UD-IQ2_XXS on the iGPU (ROCm)<br/>256K context, MTP"]
-        logs[("/data/logs/otel<br/>chat, traces, access, metrics")]
-    end
-
-    copilot -->|"/v1 + API key"| traefik
-    apps -->|"/v1 or /direct/v1"| traefik
+    clients -->|"/v1 or /direct/v1"| traefik
     traefik -->|"/v1"| router
+    router -->|"reasoning_effort: low / high"| llama
     traefik -->|"/direct/v1, /health"| llama
-    router -->|"reasoning_effort"| llama
-    traefik -. "tap: request + response" .-> archiver
-    archiver -->|"OTLP GenAI events"| otel
-    traefik -. "traces, access logs" .-> otel
-    router -. traces .-> otel
-    otel --> logs
+    traefik -. "Request + response tap" .-> archiver
+    archiver -. "GenAI events" .-> otel
+    traefik -. "OTLP telemetry" .-> otel
+    router -. "Traces" .-> otel
+    otel -. "Write to disk" .-> logs
+
+    classDef client fill:#f1f5f9,stroke:#64748b,color:#0f172a
+    classDef api fill:#dbeafe,stroke:#2563eb,color:#1e3a8a
+    classDef inference fill:#ede9fe,stroke:#7c3aed,color:#4c1d95
+    classDef telemetry fill:#dcfce7,stroke:#16a34a,color:#14532d
+    class clients client
+    class traefik,router api
+    class llama inference
+    class archiver,otel,logs telemetry
+    linkStyle 0,1,2,3 stroke:#2563eb,stroke-width:2px
+    linkStyle 4,5,6,7,8 stroke:#16a34a,stroke-width:1.5px
 ```
+
+**Solid blue arrows** show API traffic; **dashed green arrows** show chat capture
+and telemetry (traces, access logs and metrics). All server components run on the
+Strix Halo: Traefik, the router, archiver and collector in Docker
+(`glm53-gateway`), and llama-server as `glm53.service`. API requests require a key;
+`/health` does not. The API is public on port 8000; internal API and OTLP listeners
+bind to loopback. The router's unauthenticated metrics port is noted under
+[Gateway](#gateway-semantic-routing-and-chat-archive).
 
 With `--no-gateway`, llama-server listens on port 8000 directly and the Docker part is
 not installed.
 
-| | |
-|---|---|
-| Runtime | Unsloth `b13042-mix-589382b`, `linux-x64-rocm-gfx1151` |
-| Archive SHA256 | `d5f5032b877438015d6ece84cad99c53dc62c2921bdd5d43b4498a8e95a5bc62` |
-| Model | `unsloth/GLM-5.3-Flash-GGUF`, `UD-IQ2_XXS` |
-| Pinned model revision | `a38483c8cd5df544f53d70fb281afe97369d5ab6` |
-| Shards | 4, 101,844,951,904 bytes total; `download-model.py` checks each size and SHA256 |
-
 ## Installation
 
-The only hardware prerequisite is an **AMD Strix Halo device with 128 GB unified
-memory** (gfx1151).
+### Hardware and OS prerequisites
 
-Use a small BIOS UMA reservation (tested: **2 GiB**), leaving at least 120 GiB
-visible to Linux. Allow **110 GiB free disk space** in the install directory for the
-model, runtime and archive; setup checks this. Benchmarks need additional space in
-the clone. Setup needs internet access and ordinary sudo authorization, not
-passwordless sudo.
-
-### OS prerequisites
+Use a **128 GB Strix Halo device** (gfx1151) with a small BIOS UMA reservation
+(tested: **2 GiB**), leaving at least 120 GiB visible to Linux. Setup requires
+**110 GiB free disk space** for the model, runtime and archive, internet access
+and ordinary sudo authorization; passwordless sudo is not needed. Benchmarks
+need additional space in the clone.
 
 - **Reference system:** Ubuntu Server **26.10**, x86_64, running Linux
-  **7.3** (`7.3.0-15-generic`). The reported performance and host checks use this
-  environment; other Ubuntu releases and kernel versions have not been validated.
+  **7.3** (`7.3.0-15-generic`). Performance was measured here; other Ubuntu and
+  kernel versions have not been validated.
 - **Installation tools:** the scripts target Ubuntu 24.04 or newer with `apt`,
   `sudo`, **systemd** and **GRUB** (`update-grub`). Non-GRUB bootloaders require
   manual configuration of the GTT kernel parameters.
 - **GPU support:** install a kernel and matching firmware with working Strix Halo
   `amdgpu`/KFD support. `/dev/kfd` and the AMD GPU under `/sys/class/drm/` must
-  exist, along with the `render` and `video` groups. Kernel 7.3 is the reference,
-  not an enforced minimum; an older kernel must provide the same working support.
+  exist, along with the `render` and `video` groups. Kernel 7.3 is not an enforced
+  minimum; older kernels must provide the same support.
 - **Memory pages:** a **4 KiB page size** is required by the supplied GTT settings.
 - **Python:** Python **3.11 or newer** is required; setup installs the distribution's
   `python3` package and checks its version.
@@ -96,19 +94,30 @@ ls -l /dev/kfd
 
 `setup.sh` checks the host but does **not** install or upgrade the kernel, GPU
 firmware or bootloader. Prepare those first and reboot if required. The downloaded
-runtime includes its ROCm libraries; no separate ROCm SDK installation is required.
+runtime includes ROCm libraries; no separate ROCm SDK is required.
+
+### Pinned runtime and model
+
+Setup downloads and verifies these artifacts:
+
+| Artifact | Pin / verification |
+|---|---|
+| Runtime | Unsloth `b13042-mix-589382b`, `linux-x64-rocm-gfx1151` |
+| Runtime archive SHA256 | `d5f5032b877438015d6ece84cad99c53dc62c2921bdd5d43b4498a8e95a5bc62` |
+| Model | `unsloth/GLM-5.3-Flash-GGUF`, `UD-IQ2_XXS` |
+| Model revision | `a38483c8cd5df544f53d70fb281afe97369d5ab6` |
+| Model shards | 4; 101,844,951,904 bytes total. `download-model.py` checks each size and SHA256. |
 
 ### Clone, install, reboot
 
-`git` must be available to clone; on Ubuntu install it with
+Install `git` if needed:
 `sudo -A apt-get update && sudo -A apt-get install -y git` if needed.
 
-Run as the normal user who will own the installation, not as root. The clone can
-live anywhere. `setup.sh` asks for an **install directory**: the default is
-`/data/glm53` when `/data` exists, otherwise the clone itself. Use a permanent
-absolute path without spaces or special characters, because the services use it.
-If the directory's parent is not writable, setup creates it with sudo and makes
-you its owner. The service runs as that owner.
+Run as the installation owner, **not root**. The clone can live anywhere.
+`setup.sh` asks for a permanent **install directory** (absolute path, no spaces or
+special characters): `/data/glm53` if `/data` exists, otherwise the clone.
+If needed, setup creates the directory with sudo and makes you its owner.
+Services run as that owner.
 
 ```bash
 git clone https://github.com/ferzkopp/StrixHaloGLM53Setup.git
@@ -124,9 +133,12 @@ sudo -v
 ./setup.sh
 ```
 
-Options: `--local-only` (loopback only), `--no-gateway` (llama-server serves port 8000
-directly, without routing or archive, and nothing is installed with Docker) and `--log-dir DIR` (default
-`/data/logs` when `/data` exists, otherwise `logs/` in the install directory).
+Options:
+
+- `--local-only`: bind the API to loopback.
+- `--no-gateway`: serve directly on port 8000, without Docker, routing or archive.
+- `--log-dir DIR`: log directory (default: `/data/logs` if `/data` exists,
+  otherwise `logs/` in the install directory).
 
 `setup.sh` performs these steps, in order:
 
@@ -150,29 +162,27 @@ directly, without routing or archive, and nothing is installed with Docker) and 
    each shard's SHA256 is verified.
 9. Installs the systemd units for the install directory and its owner and enables
    `glm53` and `glm53-gateway` at boot.
-10. Summarizes what to expect after the reboot and offers to reboot.
+10. Summarizes startup expectations and offers to reboot.
 
-Model download can take an hour or more depending on the connection. If it is
-interrupted, rerun `./setup.sh` with the same directory to resume. Do not reboot
-until setup completes. `glm53-download` is installed for manual recovery but
-deliberately **not enabled at boot**, so a large download cannot block startup.
+The model download can take an hour or more. If interrupted, rerun `./setup.sh`
+with the same directory to resume. **Do not reboot until setup completes.**
+`glm53-download` is installed for manual recovery, **not enabled at boot**,
+so downloads cannot block startup.
 
 `setup.sh` can be rerun with the same directory. It refreshes the scripts and units,
 preserves an existing nonempty API key, a locally edited `server.env` (except
 `GLM_HOST` and `GLM_PORT`) and a locally edited router configuration, and verifies a
-cached runtime archive. It skips an already verified
-model revision and refuses to overwrite a conflicting GTT drop-in.
-Python 3.11 or newer is required. For sudo prompts, the scripts use sudo's askpass
-mechanism (`sudo -A`). Configure `SUDO_ASKPASS` for your environment, or authorize
-sudo first with `sudo -v` in your terminal; setup keeps that authorization alive
-during the download.
+cached runtime archive. It skips verified model revisions and refuses to
+overwrite a conflicting GTT drop-in.
+
+Scripts use sudo's askpass mechanism (`sudo -A`). Configure `SUDO_ASKPASS`, or run
+`sudo -v` in your terminal first; setup keeps authorization alive during downloads.
 
 The GTT drop-in sets a **120 GiB ceiling**, not a reservation. It assumes 4 KiB
 pages and requires a reboot. The inference service has a 116 GiB cgroup cap,
-no swap, and runs as the folder owner with the `render` and `video` supplementary
-groups. Base setup makes no sudoers changes; the gateway uses Docker (installed if
-missing), and its containers run as the folder owner. Network changes are limited to
-the listen addresses and, only when ufw is already active, the port 8000 rules above.
+no swap, and the `render` and `video` supplementary groups. Setup makes no sudoers
+changes. Network changes are limited to listen addresses and, if ufw is already
+active, the port 8000 rules above.
 
 ### Verify after reboot
 
@@ -180,13 +190,11 @@ the listen addresses and, only when ufw is already active, the port 8000 rules a
 python3 /data/glm53/check-endpoint.py   # use your install directory
 ```
 
-`check-endpoint.py` checks that `glm53` (and `glm53-gateway`) is running and waits up
-to 300 seconds (`--wait`) for the model to load; on the first boot with the gateway it
-also waits for the router to download its decision model. It then checks that
-unauthenticated requests are rejected, that the model list includes `glm-5.3-flash`,
-and that a short chat completion returns the right answer. With the gateway it also
-checks that the router chose a decision and that the exchange reached the chat archive.
-It tests `/health` on every LAN and Tailscale address and prints all endpoint URLs:
+`check-endpoint.py` verifies the services and waits up to 300 seconds (adjust with
+`--wait`) for model loading, including the router's first-start download. It checks
+authentication, the model list and a short chat answer; with the gateway, it also
+checks the routing decision and archived exchange. It tests `/health` on every
+LAN and Tailscale address and prints the endpoint URLs:
 
 ```text
 Endpoint URLs (OpenAI-compatible, model glm-5.3-flash):
@@ -199,11 +207,10 @@ Endpoint URLs (OpenAI-compatible, model glm-5.3-flash):
 It exits nonzero if any check fails. Remote URLs are tested from the server
 itself, so client-side firewalls or routing can still differ.
 
-The model took about 75 seconds to load in the measured installation. Before
-startup, `check-ready.py` refuses to start the service if GTT is below 110 GiB,
-available RAM is below 108 GiB, or verified model files are missing. Run it manually
-only while `glm53` is stopped, because the loaded model uses that memory. A refused
-start exits with code 78 and does not restart in a loop. After fixing the cause, run
+Measured model load time was about 75 seconds. `check-ready.py` blocks startup if
+GTT is below 110 GiB, available RAM is below 108 GiB, or verified model files are
+missing. Run it manually **only while `glm53` is stopped**. A refused start exits
+with code 78 without a restart loop. After fixing the cause, run
 `sudo -A systemctl reset-failed glm53 && sudo -A systemctl start glm53`.
 If `/dev/kfd` is missing, update the OS kernel/firmware for Strix Halo before
 retrying setup. If memory is insufficient, reduce the BIOS UMA reservation and
@@ -256,7 +263,7 @@ sudo -A systemctl disable glm53          # disable autostart
 sudo -A systemctl disable --now glm53    # stop and disable
 ```
 
-Model download, if a re-download is ever needed:
+To download the model again:
 
 ```bash
 sudo -A systemctl start glm53-download   # or: restart after a failure
@@ -265,13 +272,6 @@ du -h /data/glm53/models/UD-IQ2_XXS   # your install directory
 ```
 
 ## Gateway: semantic routing and chat archive
-
-```text
-clients ──► Traefik :8000 ──tap──► chat archive ──► OTel Collector ──► /data/logs/otel/*.jsonl
-              │  /v1/...        ► vLLM Semantic Router :8899 ─┐  (Vela 2.0 0.3B on CPU)
-              │  /direct/v1/... ────────────────────────────── ├─► llama-server 127.0.0.1:8001
-              └  /health        ─────────────────────────────── ┘
-```
 
 `glm53-gateway.service` runs `docker compose` in `gateway/` of the install directory,
 after `glm53`. All containers use the host network, run as the folder owner with
@@ -286,9 +286,9 @@ read-only root filesystems and memory limits, and use pinned image digests:
 
 The whole gateway uses about 2.5–4 GiB of the roughly 13 GiB left after GLM loads.
 
-**Semantic routing.** The router's decision model, Vela 2.0 0.3B, runs on the CPU and
-answers in about 40 ms. It is downloaded (1.2 GB) on the first start into
-`gateway/state/router-models`. The recipe in `gateway/router/config.yaml`:
+**Semantic routing.** Vela 2.0 0.3B runs on the CPU and classifies requests in about
+40 ms. Its 1.2 GB download is cached in `gateway/state/router-models` on first
+start. The recipe in `gateway/router/config.yaml` selects:
 
 | Decision | When | GLM `reasoning_effort` |
 |---|---|---|
@@ -301,12 +301,13 @@ answers in about 40 ms. It is downloaded (1.2 GB) on the first start into
   `x-vsr-trace` with the matched signals and confidence.
 - `/direct/v1` bypasses the router and keeps the client's `reasoning_effort` (for example
   `max`). The benchmark scripts call llama-server on `127.0.0.1:8001` directly.
-- The configuration contains commented placeholders for additional model servers (for
-  example a vision model on another GPU) and an image-input decision. Edit
-  `gateway/router/config.yaml`; the router reloads it, and listener changes need
-  `sudo -A systemctl restart glm53-gateway`. Setup keeps an edited copy.
+- `gateway/router/config.yaml` includes commented placeholders for other model
+  servers (such as vision on another GPU) and an image-input decision. The router
+  reloads edits; listener changes require `sudo -A systemctl restart glm53-gateway`.
+  Setup preserves an edited copy.
 
-**Observability.** Files in `/data/logs/otel` (your `--log-dir`), OTLP JSON, one batch per line:
+**Observability.** `<log-dir>/otel` (default `/data/logs/otel`) contains OTLP JSON,
+one batch per line:
 
 | File | Content | Size bound |
 |---|---|---|
@@ -361,18 +362,25 @@ management API listens on `127.0.0.1:8898`.
 | Auth header | `Authorization: Bearer <key>` |
 
 - `/health` answers without a key; all other endpoints return 401 without a valid key.
-- `reasoning_effort` accepts only `low`, `high` and `max`, either top level or in
-  `chat_template_kwargs`. Any other value, such as `medium`, becomes `max`. Without one,
-  llama-server uses `low` (`--reasoning-effort low` in `glm53.service`). On the routed
-  `/v1` path, the router's decision replaces the client's value.
+- `reasoning_effort` accepts `low`, `high` or `max`, top level or in
+  `chat_template_kwargs`. Other values (including `medium`) become `max`; omitted
+  values default to `low` (`glm53.service`). The router overrides this on `/v1`.
 - For plain chat clients, pass `clear_thinking=true` so earlier reasoning isn't kept in the context.
 
 ### Network access
 
-- By default the API listens on **all IPv4 interfaces** (Traefik on port 8000; without the gateway, `GLM_HOST=0.0.0.0` in `server.env`). It is reachable from the LAN and, if the host is on a tailnet, at `http://<host>.<tailnet>.ts.net:8000/v1` or its `100.x` address. Tailscale configuration is not changed.
-- Every API request still needs the key. LAN traffic is **plain HTTP**, so anyone on the LAN who can observe it can read the key and prompts. Use the Tailscale URL, which is WireGuard-encrypted, or an SSH tunnel on networks you do not trust.
-- If ufw is active during setup, it allows TCP port 8000 from `10.0.0.0/8`, `172.16.0.0/12` and `192.168.0.0/16`, and on `tailscale0`. Rules are tagged with the comment `glm53`. If ufw is inactive, nothing is changed. Setup warns when the host has a public IPv4 address and no active ufw firewall.
-- For loopback only, rerun `./setup.sh --dir <install directory> --local-only` and reboot (or restart `glm53` and `glm53-gateway`). Remote access then needs an SSH tunnel, for example `ssh -N -L 8000:127.0.0.1:8000 <ssh-host>`.
+- The API defaults to **all IPv4 interfaces** on port 8000 (without the gateway,
+  `GLM_HOST=0.0.0.0` in `server.env`). Use a LAN address or, on a tailnet,
+  `http://<host>.<tailnet>.ts.net:8000/v1` or the `100.x` address. Setup does not
+  change Tailscale configuration.
+- LAN traffic is **plain HTTP**: observers can read the API key and prompts.
+  On untrusted networks, use WireGuard-encrypted Tailscale or an SSH tunnel.
+- If ufw is active, setup allows TCP 8000 from `10.0.0.0/8`, `172.16.0.0/12` and
+  `192.168.0.0/16`, and on `tailscale0`, with rules tagged `glm53`. Inactive ufw
+  is left unchanged. Setup warns about public IPv4 addresses without active ufw.
+- For loopback only, rerun `./setup.sh --dir <install directory> --local-only`
+  and reboot (or restart `glm53` and `glm53-gateway`). For remote access, tunnel
+  with `ssh -N -L 8000:127.0.0.1:8000 <ssh-host>`.
 
 Local authenticated test that doesn't print the key (run from the install directory):
 
@@ -396,8 +404,8 @@ PY
 
 ### GitHub Copilot in VS Code
 
-VS Code can add the server to the Copilot model picker as a custom
-OpenAI-compatible endpoint. This was tested with Copilot Chat in agent mode.
+Add the server as a custom OpenAI-compatible endpoint in VS Code's Copilot model
+picker (tested with Copilot Chat in agent mode).
 
 1. Run `python3 /data/glm53/check-endpoint.py` and pick a URL from its list.
    On untrusted networks, use the Tailscale URL rather than the plain-HTTP LAN URL.
@@ -408,7 +416,7 @@ OpenAI-compatible endpoint. This was tested with Copilot Chat in agent mode.
      `http://<tailscale-ip>:8000/v1/chat/completions`
    - **API key:** the content of `api-key` in the install directory. VS Code keeps it in
      its secret storage, so the configuration refers only to `${input:...}`.
-   - **Model ID:** `glm-5.3-flash`, exactly as `/v1/models` lists it
+   - **Model ID:** `glm-5.3-flash` (also accepted by the routed endpoint)
    - **Tool calling:** on, because agent mode needs it. llama-server supports tools with `--jinja`.
    - **Vision:** off; no image projector is loaded.
    - **Context limits:** input plus output must fit the server's `GLM_CTX`
@@ -416,8 +424,8 @@ OpenAI-compatible endpoint. This was tested with Copilot Chat in agent mode.
 5. Select **GLM-5.3 Flash** in the chat model picker. To check that requests arrive, run
    `journalctl -u glm53 -f`, or look at the newest records in `/data/logs/otel/chat.jsonl`.
 
-The resulting entry should look like this. Replace the placeholders, keep the
-`apiKey` reference that VS Code generated, and never paste the key itself:
+Example entry: replace placeholders, keep VS Code's generated `apiKey` reference,
+and **never paste the key itself**:
 
 ```json
 {
@@ -439,20 +447,18 @@ The resulting entry should look like this. Replace the placeholders, keep the
 }
 ```
 
-- **Output limit, 64K:** reasoning tokens count against the output limit. At high effort
-  GLM can think for tens of thousands of tokens: with a 32K cap, 7 of 40 GPQA answers
-  were cut off. A cut-off answer is lost, while a large limit costs nothing until it is used.
-  At about 20 t/s, 64K tokens is the most one answer can practically take (about 55 minutes).
+- **Output limit, 64K:** includes reasoning tokens. A 32K cap cut off 7 of 40 GPQA
+  answers at high effort. A higher cap costs nothing until used, but generating
+  64K tokens takes about 55 minutes at 20 t/s.
 - **Input limit, 192K:** `maxInputTokens + maxOutputTokens` equals the 256K context. The
-  input limit decides when Copilot compacts the conversation. Prefill is slow at depth
-  (about 73 t/s at 50K), so long conversations rely on the prompt cache, which reuses
-  the unchanged prefix of the previous request. A lower value, such as 131072, makes
-  Copilot compact sooner and keeps uncached prefills shorter.
+  input limit controls conversation compaction. Deep prefill is slow (about
+  73 t/s at 50K), so long chats rely on cached prefixes. A lower limit, such as
+  131072, compacts sooner and shortens uncached prefills.
 - If you change `GLM_CTX`, update both values.
 - There is one slot. Parallel requests, such as a benchmark run, queue behind each other.
-- With the gateway, the router chooses the effort per request (`low`, or `high` for hard
-  requests). Use the URL with `/direct/v1/chat/completions` to keep the server default
-  `low` for every request. Every Copilot exchange through port 8000 is archived.
+- The gateway chooses `low` or `high` effort per request. To bypass it, use
+  `/direct/v1/chat/completions`: client effort is preserved, defaulting to `low`
+  when omitted. Both API paths through port 8000 archive Copilot exchanges.
 
 ## Tuning
 
@@ -468,11 +474,11 @@ Rerunning setup keeps your edits, except that it sets `GLM_HOST` and `GLM_PORT`.
 
 ## Quality benchmark
 
-The optional suite uses [Inspect Evals](https://ukgovernmentbeis.github.io/inspect_evals/),
-installed in `bench/inspect_evals/.venv`. It is not needed to serve the model.
-Recreate it with `./bench/setup.sh`; this installs `uv` if needed, fetches Inspect
-Evals at commit `b4353165b10f40f71aa9b1dbb029cecb0e01389f`, and creates the pinned
-Python environments. HumanEval requires Docker sandboxes:
+The optional [Inspect Evals](https://ukgovernmentbeis.github.io/inspect_evals/)
+suite is installed in `bench/inspect_evals/.venv`; serving does not require it.
+`./bench/setup.sh` installs `uv` if needed, fetches commit
+`b4353165b10f40f71aa9b1dbb029cecb0e01389f` and creates pinned Python environments.
+HumanEval requires Docker sandboxes:
 
 ```bash
 sudo -A apt-get install -y docker.io docker-compose-v2
@@ -493,44 +499,55 @@ cd bench/inspect_evals && .venv/bin/inspect view --log-dir ../logs/<run>
 BENCH_MODEL=<inspect model spec> ./bench/launch.sh full   # same suite, other model
 ```
 
-- `bench/logs/<run>/summary.md` has scores, truncations and errors for each run.
-- `bench/reference-scores.md` has published scores to compare against.
-- **Fixed sample order:** every test uses `--sample-shuffle 42`. Runs stopped by a time budget keep a prefix of that order, and later runs continue with item ranges, so all models are compared on the same items.
+- **Run summaries:** `bench/logs/<run>/summary.md` lists scores, truncations and
+  errors; `bench/reference-scores.md` lists published comparisons.
+- **Fixed sample order:** `--sample-shuffle 42` keeps item order consistent across
+  models. Time-limited runs retain a prefix; continuations use item ranges.
 - **Judge:** `bench/judge.env` selects GitHub Copilot (`claude-sonnet-5.5`) through the localhost adapter `bench/copilot-judge/server.py`.
-  - To enable it, copy `bench/judge.env.example` to `bench/judge.env` and save your own fine-grained PAT with the "Copilot Requests" permission in `bench/copilot-judge/github-token` (mode 600). A Copilot entitlement is required; no account or credential is included.
+  - Copy `bench/judge.env.example` to `bench/judge.env`. Save your own fine-grained
+    PAT with "Copilot Requests" permission in `bench/copilot-judge/github-token`
+    (mode 600). A Copilot entitlement is required; no credentials are included.
   - The judge grades SimpleQA (original paper grader) and WritingBench, and plays the simulated user in tau2.
   - Each call costs Copilot premium requests. Without `judge.env`, GLM grades itself.
-- **Runs:** the initial run used self-judging, followed by continuation runs. Later runs repeated the judged tests with the Copilot judge, added BFCL multi-turn and tau2 items, and continued GPQA. Claude Haiku 4.5 ran through Copilot in parallel.
-- **Merging runs:** `bench/consolidate.py logs/<run> ...` combines logs into one score per test. Each item counts once, and judged tests use only Copilot-judged logs.
-- **Automatic restarts:** system package updates can restart services and interrupt long runs. Schedule maintenance outside benchmark windows. The setup does not change automatic-update policy.
+- **Runs:** initial and continuation runs used self-judging. Later runs repeated
+  judged tests with Copilot, added BFCL multi-turn and tau2, and continued GPQA.
+  Claude Haiku 4.5 ran through Copilot in parallel.
+- **Merging:** `bench/consolidate.py logs/<run> ...` produces one score per test,
+  counting each item once and using only Copilot-judged logs for judged tests.
+- **Automatic restarts:** package updates can interrupt runs. Schedule maintenance
+  outside benchmark windows; setup leaves automatic-update policy unchanged.
 - **Flash-attention check** (WikiText-2, 8K context):
   - FA off / f16: 3.963
   - FA on / f16: 3.960
   - FA on / q8 KV: 3.964
   - All are ±0.052, so FA on and the q8 KV cache cause no measurable loss.
-  - To repeat, obtain the `wikitext-2-raw-v1` test split from [WikiText](https://huggingface.co/datasets/Salesforce/wikitext), save its raw text as `bench/fa-check/wiki.test.raw`, and run `./bench/fa-check/run.sh`. The script uses the first 250,000 bytes, temporarily stops inference and restarts it on exit. Dataset text and raw logs are not distributed here.
+  - To repeat, save the `wikitext-2-raw-v1` test split from
+    [WikiText](https://huggingface.co/datasets/Salesforce/wikitext) as
+    `bench/fa-check/wiki.test.raw`, then run `./bench/fa-check/run.sh`.
+    It uses the first 250,000 bytes, stops inference and restarts it on exit.
+    Dataset text and raw logs are not distributed.
 
-**Result verification:** the eight GLM scores and sample counts below
-were recomputed from the retained local source logs before preparing this public
-copy and match the table. The Haiku comparison matches its saved summary.
-No new inference run was performed for publication. Only aggregate summaries are
-published under `bench/logs/`; raw samples, prompts, downloaded datasets and
-private adapter state are excluded. External reference scores remain the dated
-research in `bench/reference-scores.md`, not a freshly refreshed leaderboard.
+**Verification:** all eight GLM scores and sample counts were recomputed from
+retained local logs; Haiku scores match its saved summary. Publication involved
+no new inference runs. Only aggregate summaries are included in `bench/logs/`,
+not samples, prompts, datasets or private adapter state. External scores are
+dated research in `bench/reference-scores.md`, not a current leaderboard.
 
 ### Results
 
-**This setup** is GLM-5.3-Flash `UD-IQ2_XXS` on a 128 GB Strix Halo device.
-Results are merged with `bench/consolidate.py`: each scored item counts once
-(the first completed occurrence wins), with the judge/effort filters described
-above. Errored or unscored items are excluded; scored truncated answers remain.
-The script is specific to these runs: keep different tested models and different
-generation settings in separate invocations. Per-run summaries can include
-overlapping items and earlier self-judged results, so do not simply add their counts.
+**This setup:** GLM-5.3-Flash `UD-IQ2_XXS`, 128 GB Strix Halo.
+`bench/consolidate.py` counts each scored item once (first completed occurrence),
+applying the judge/effort filters above. It excludes errored or unscored items
+but retains scored truncated answers. Keep different models and generation
+settings in separate invocations. Do not add per-run counts: items can overlap
+and include earlier self-judged results.
 
-**Haiku 4.5, same harness** is Claude Haiku 4.5 measured here through the Copilot adapter, with the same tests, item order, effort and judge.
+**Haiku 4.5, same harness:** measured through the Copilot adapter with the same
+tests, item order, effort and judge.
 
-Other columns are published scores from `bench/reference-scores.md`. They come from other harnesses and settings, so treat them as indicative; "–" means no published score was found.
+Other columns use published scores from `bench/reference-scores.md`, with
+different harnesses and settings: comparisons are indicative. "–" means no
+published score was found.
 
 Model columns:
 - **GLM full:** the same model at full precision.
@@ -538,18 +555,20 @@ Model columns:
 - **gpt-oss-120b:** the same hardware class as this setup.
 - **Frontier:** Claude Haiku 4.5, Claude Opus 4.5, Claude Opus 5.5 and GPT-6.2 Astra.
 
-All values are percentages, except WritingBench, which is a 0–100 score. For this setup that is the judge's 1–10 score × 10, the same scale as the official leaderboard. The "± 95%" column is this setup's 95% confidence interval.
+Values are percentages except WritingBench (0–100: the judge's 1–10 score × 10,
+matching the official leaderboard scale). "± 95%" is this setup's 95% confidence
+interval.
 
 | Test | What it measures | n | This setup | ± 95% | Haiku 4.5, same harness | GLM full | Gemma 4 31B | Qwen3.6-35B-A3B | gpt-oss-20b | gpt-oss-120b | Claude Haiku 4.5 | Claude Opus 4.5 | Claude Opus 5.5 | GPT-6.2 Astra |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| BFCL single-turn | Picks the right tool or function and fills in correct arguments for one request (Berkeley Function-Calling Leaderboard) | 150 | **76.7** | 6.8 | – | – | – | – | – | – | 80.6 ¹ | 84.2 ² | – | – |
-| BFCL multi-turn | Keeps using tools correctly across a multi-step conversation where earlier actions change the state | 60 | **71.7** | 11.4 | – | – | – | – | – | – | 41.9 ¹ | 68.4 ² | – | – |
-| tau2 retail | Works as a customer-service agent with tools (orders, returns, exchanges) while talking to a simulated customer; passes only if the final database state is right | 46 | **89.1** | 9.0 | – | 78.2 ¹² | 86.4 ³ ⁶ | – | 54.8 ⁹ | 67.8 ⁹ | 83.2 ⁶ | 79.6 ¹³ | – | – |
-| IFEval (prompt-strict) | Follows instructions a program can check, such as "exactly 3 bullet points" or "no commas"; a prompt counts only if every instruction is met | 200 | **83.5** | 5.1 | 83.5 ¹⁴ | – | 91.3 ¹³ | 89.6 | 60.4 | 78.2 | – | – | – | – |
-| HumanEval ⁸ | Writes short Python functions from a description; they must pass hidden unit tests | 55 | **98.2** | 3.5 | 92.5 ¹⁴ | 93.3 ⁴ | 94.5 ¹⁰ | 93.3 ¹⁰ | 73 ¹⁰ | 87 ¹⁰ | 98.2 ¹⁰ | – | – | – |
-| GPQA Diamond | Hard, PhD-level multiple-choice questions in biology, chemistry and physics, written to resist simple web lookup | 40 | **72.5** | 13.8 | 62.1 ¹⁴ | 90.1 | 75.8 ¹³ | 84.9 ¹³ | 60.8 ¹³ | 75.8 ¹³ | 71.2 ¹³ | 86.0 ¹³ | 90.6 | 96.8 ¹³ |
-| SimpleQA Verified | Short fact questions; tests what the model knows, and whether it declines instead of making things up | 144 | **19.4** | 6.5 | 6.0 ¹⁴ | 33.5 ⁵ | 10.4 | – | 6.7 ⁹ | 16.8 ⁹ | 13.2 | 45.7 | 72.2 | 78.5 |
-| WritingBench ⁸ | Real-world writing tasks (here reports, summaries and technical documents) scored by a judge model against task-specific criteria | 8 | **64.2** | 14.0 | 47.5 ¹⁴ | – | 64.2 ¹¹ | – | 54.3 ¹¹ | 67.5 ¹¹ | 77.1 ⁷ | 79.8 ⁷ | – | – |
+| BFCL single-turn | Tool/function selection and arguments for one request (Berkeley Function-Calling Leaderboard) | 150 | **76.7** | 6.8 | – | – | – | – | – | – | 80.6 ¹ | 84.2 ² | – | – |
+| BFCL multi-turn | Correct tool use across conversations with changing state | 60 | **71.7** | 11.4 | – | – | – | – | – | – | 41.9 ¹ | 68.4 ² | – | – |
+| tau2 retail | Customer service with tools and a simulated customer; final database state must be correct | 46 | **89.1** | 9.0 | – | 78.2 ¹² | 86.4 ³ ⁶ | – | 54.8 ⁹ | 67.8 ⁹ | 83.2 ⁶ | 79.6 ¹³ | – | – |
+| IFEval (prompt-strict) | Programmatically checked instructions (e.g. exactly 3 bullets); all must pass | 200 | **83.5** | 5.1 | 83.5 ¹⁴ | – | 91.3 ¹³ | 89.6 | 60.4 | 78.2 | – | – | – | – |
+| HumanEval ⁸ | Python functions that must pass hidden unit tests | 55 | **98.2** | 3.5 | 92.5 ¹⁴ | 93.3 ⁴ | 94.5 ¹⁰ | 93.3 ¹⁰ | 73 ¹⁰ | 87 ¹⁰ | 98.2 ¹⁰ | – | – | – |
+| GPQA Diamond | Lookup-resistant, PhD-level biology, chemistry and physics questions | 40 | **72.5** | 13.8 | 62.1 ¹⁴ | 90.1 | 75.8 ¹³ | 84.9 ¹³ | 60.8 ¹³ | 75.8 ¹³ | 71.2 ¹³ | 86.0 ¹³ | 90.6 | 96.8 ¹³ |
+| SimpleQA Verified | Factual knowledge and abstention rather than fabrication | 144 | **19.4** | 6.5 | 6.0 ¹⁴ | 33.5 ⁵ | 10.4 | – | 6.7 ⁹ | 16.8 ⁹ | 13.2 | 45.7 | 72.2 | 78.5 |
+| WritingBench ⁸ | Judge-scored writing against task-specific criteria; here reports, summaries and technical documents | 8 | **64.2** | 14.0 | 47.5 ¹⁴ | – | 64.2 ¹¹ | – | 54.3 ¹¹ | 67.5 ¹¹ | 77.1 ⁷ | 79.8 ⁷ | – | – |
 
 Settings for this setup:
 
@@ -601,11 +620,11 @@ Footnotes:
 
 ## Publication contents
 
-This folder holds scripts, configuration, benchmark plans and documentation only.
-It contains no model weights, runtime binaries, third-party checkouts, datasets,
-virtual environments, credentials, raw evaluation logs or git history from the
-original installation. The original installation is not needed to use it.
-`.gitignore` excludes generated and private content when setup is run again:
+This repository contains only scripts, configuration, benchmark plans and
+documentation; the original installation is not required. Model weights,
+binaries, third-party checkouts, datasets, environments, credentials, raw logs
+and original installation history are excluded. `.gitignore` keeps generated
+and private content out of git:
 
 | Not in git | How to recreate |
 |---|---|
@@ -620,19 +639,19 @@ original installation. The original installation is not needed to use it.
 | Raw benchmark logs (`*.eval`) | Not published: they contain benchmark questions (GPQA asks that its items stay offline). Only `bench/logs/*/summary.md` is included. |
 | Flash-attention dataset and logs | Supply WikiText-2 as described above; rerun `bench/fa-check/run.sh`. |
 
-`glm53.service`, `glm53-download.service` and `glm53-gateway.service` are systemd templates.
-`./install-services.sh --print` previews their rendered form without changing the
-system. Setup renders them for the install directory, reloads systemd and enables
-`glm53` and `glm53-gateway`; it does not start them before the reboot. To move an installation, rerun
-`./setup.sh --dir <new directory>`. Base system configuration is limited to
-`/etc/default/grub.d/99-glm53-gtt.cfg` followed by `update-grub`, plus the `glm53`
-ufw rules if ufw is active. Review the scripts before granting sudo access.
+The three systemd units are templates. `./install-services.sh --print` previews
+rendered units without changing the system. Setup renders them for the install
+directory, reloads systemd and enables `glm53` and `glm53-gateway` without starting
+them before reboot. To move an installation, rerun `./setup.sh --dir <new directory>`.
+Base system changes are the GTT drop-in (`/etc/default/grub.d/99-glm53-gtt.cfg`,
+then `update-grub`) and `glm53` ufw rules if ufw is active.
+**Review the scripts before granting sudo access.**
 
-When copying into a newly cloned repository, copy **this folder's contents**,
-including `.gitignore`, rather than the old running installation. No repository
-is initialized or pushed by these scripts. Inspect `git status --short` and the
-staged diff before publishing. Third-party downloads remain subject to their own
-licenses and access terms; they are fetched from upstream, not redistributed.
+When copying to a new clone, use **this folder's contents**, including `.gitignore`,
+not the running installation. Scripts never initialize or push a repository.
+Check `git status --short` and the staged diff before publishing. Third-party
+downloads are fetched upstream, not redistributed, and retain their own licenses
+and access terms.
 
 ## Rollback
 
@@ -656,8 +675,7 @@ sudo -A update-grub
 sudo -A ufw status numbered   # delete the rules commented "glm53" with: sudo -A ufw delete <n>
 ```
 
-Downloaded files, the chat archive in the log directory and your API key remain until you remove them.
-Installed software packages are not uninstalled by these steps.
+Downloads, the chat archive, API key and installed packages remain.
 To keep GLM but drop the gateway, rerun `./setup.sh --dir <install directory> --no-gateway`
 and reboot.
 
