@@ -1,0 +1,9 @@
+# Night 3: judged tests with the Copilot judge (claude-sonnet-5.5), rerun from item 1
+# so every item is graded the same way; more BFCL multi-turn items; then continue
+# GPQA (high) where night 2 stopped. This is the fixed continuation plan used.
+# label           range     minutes effort max_tokens
+bfcl_multi        11-60     75
+tau2_retail       1-40      180
+simpleqa_verified 1-200     110
+writingbench      1-30      150
+gpqa_diamond      33-198 120  high   32768

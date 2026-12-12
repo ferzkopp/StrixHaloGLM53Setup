@@ -1,0 +1,26 @@
+[Unit]
+Description=Download and verify pinned GLM-5.3-Flash model
+After=network.target
+ConditionPathExists=!@GLM_DIR@/models/verified
+StartLimitIntervalSec=3600
+StartLimitBurst=5
+
+[Service]
+Type=oneshot
+User=@GLM_USER@
+WorkingDirectory=@GLM_DIR@
+ExecStart=/usr/bin/python3 -u @GLM_DIR@/download-model.py
+TimeoutStartSec=infinity
+Restart=on-failure
+RestartSec=60
+MemoryMax=2G
+MemorySwapMax=0
+Nice=10
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=@GLM_DIR@/models
+
+[Install]
+WantedBy=multi-user.target

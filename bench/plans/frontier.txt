@@ -1,0 +1,11 @@
+# Copilot-served comparison models (same Inspect tasks, item ranges, effort and judge
+# as the GLM runs). Launch per model, e.g.:
+#   UNIT=glm53-bench-haiku45 BENCH_MODEL=openai-api/cpj/claude-haiku-4.5 \
+#   BENCH_CONNECTIONS=4 RUN_ID=frontier-claude-haiku-4.5 ./launch.sh plan plans/frontier.txt
+# BFCL and tau2 need tool-call passthrough in the adapter (not implemented yet).
+# label           range   minutes effort max_tokens
+ifeval            1-200   240
+humaneval         1-80    240     max    65536
+gpqa_diamond      1-198   300     high   32768
+simpleqa_verified 1-200   240
+writingbench      1-30    240

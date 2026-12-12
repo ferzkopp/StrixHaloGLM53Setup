@@ -1,0 +1,28 @@
+# Secrets (never commit)
+api-key
+bench/copilot-judge/github-token
+bench/judge.env
+
+# Large or reproducible artifacts (see README.md "Installation")
+models/
+downloads/
+runtime/
+bench/inspect_evals/
+.venv/
+__pycache__/
+
+# Benchmark outputs: raw Inspect logs contain benchmark questions (GPQA asks that its
+# items not be published), so only Markdown summaries are kept.
+bench/logs/**
+!bench/logs/**/
+!bench/logs/**/summary.md
+bench/logs/*.orig-backup/
+bench/copilot-judge/state/
+bench/copilot-judge/*.log
+bench/fa-check/wiki.*.raw
+bench/fa-check/*.log
+runtime-help.txt
+
+# Transient
+*.next
+*.partial

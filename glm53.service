@@ -1,0 +1,44 @@
+[Unit]
+Description=GLM-5.3-Flash authenticated ROCm inference
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=600
+StartLimitBurst=2
+
+[Service]
+Type=simple
+User=@GLM_USER@
+SupplementaryGroups=render video
+WorkingDirectory=@GLM_DIR@
+EnvironmentFile=@GLM_DIR@/server.env
+ExecStartPre=/usr/bin/python3 @GLM_DIR@/check-ready.py
+ExecStart=@GLM_DIR@/runtime/llama-server \
+    --model @GLM_DIR@/models/UD-IQ2_XXS/GLM-5.3-Flash-UD-IQ2_XXS-00001-of-00004.gguf \
+    --alias glm-5.3-flash \
+    --device ROCm0 --gpu-layers all --fit off \
+    --ctx-size ${GLM_CTX} --parallel 1 \
+    --batch-size 2048 --ubatch-size ${GLM_UBATCH} --threads 8 \
+    --flash-attn on --cache-type-k q8_0 --cache-type-v q8_0 \
+    --load-mode none --cache-ram 512 \
+    --spec-type ${GLM_SPEC_TYPE} --spec-draft-n-max ${GLM_DRAFT_MAX} --spec-draft-p-min 0.75 \
+    --jinja --reasoning-effort low \
+    --temp 1.0 --top-p 0.95 --top-k 0 --min-p 0 \
+    --host 127.0.0.1 --port 8000 \
+    --api-key-file @GLM_DIR@/api-key \
+    --metrics --no-webui --no-agent
+Restart=on-failure
+RestartSec=15
+RestartPreventExitStatus=78 SIGKILL
+TimeoutStopSec=90
+MemoryAccounting=yes
+MemoryMax=116G
+MemorySwapMax=0
+OOMPolicy=stop
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+
+[Install]
+WantedBy=multi-user.target

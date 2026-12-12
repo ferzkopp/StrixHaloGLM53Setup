@@ -1,0 +1,6 @@
+# Night 2 (2026-12-10): continue night-1 runs (same seeded order, items after those completed).
+# label        range    minutes effort max_tokens
+tau2_retail    9-20     60
+ifeval         84-200   75
+humaneval      28-80    75      max    65536
+gpqa_diamond   1-198    240     high   32768
