@@ -5,6 +5,7 @@
 #   :8000  Traefik (public)          :8001  llama-server (glm53.service, loopback)
 #   :8899  semantic router (loopback) :8898  router management API (loopback)
 #   :9190  router Prometheus metrics  :8090  chat archive (loopback)
+#   :8091  request normalizer (loopback)
 #   :4317/4318/4320  OpenTelemetry Collector (loopback)
 name: glm53-gateway
 
@@ -30,6 +31,18 @@ services:
     volumes:
       - ./chat-archiver.py:/app/chat-archiver.py:ro
     mem_limit: 1g
+    restart: unless-stopped
+
+  request-normalizer:
+    image: python:3.14-alpine@sha256:3b0500378d9f0ed11b79634d633a65757fca197f927cbdbe06999ca3dadd7880
+    network_mode: host
+    user: "${GLM_UID}:${GLM_GID}"
+    read_only: true
+    command: ["python3", "-u", "/app/request-normalizer.py"]
+    volumes:
+      - ./request-normalizer.py:/app/request-normalizer.py:ro
+    mem_limit: 256m
+    depends_on: [semantic-router]
     restart: unless-stopped
 
   semantic-router:
@@ -81,5 +94,5 @@ services:
       - ./traefik-dynamic.yaml:/etc/traefik/dynamic.yaml:ro
     # Tap records hold up to 48 MiB of body per exchange in memory.
     mem_limit: 1g
-    depends_on: [chat-archiver, semantic-router, otel-collector]
+    depends_on: [chat-archiver, request-normalizer, otel-collector]
     restart: unless-stopped

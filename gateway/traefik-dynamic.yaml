@@ -1,7 +1,7 @@
 # Traefik dynamic configuration (file provider, reloaded on change).
 #   /health      llama-server health, no key (503 while the model loads)
 #   /direct/...  llama-server without routing: the client's reasoning_effort is kept
-#   everything   vLLM Semantic Router, which picks the reasoning effort per request
+#   everything   request normalizer -> vLLM Semantic Router (reasoning effort)
 # Chat requests and responses on both API paths are copied to the chat archive.
 http:
   routers:
@@ -20,7 +20,7 @@ http:
       rule: PathPrefix(`/`)
       entryPoints: [web]
       middlewares: [chat-archive]
-      service: semantic-router
+      service: request-normalizer
       priority: 1
 
   middlewares:
@@ -46,10 +46,10 @@ http:
       loadBalancer:
         servers:
           - url: http://127.0.0.1:8001
-    semantic-router:
+    request-normalizer:
       loadBalancer:
         servers:
-          - url: http://127.0.0.1:8899
+          - url: http://127.0.0.1:8091
     chat-archiver:
       loadBalancer:
         servers:

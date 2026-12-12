@@ -17,7 +17,7 @@ ARCHIVE=app-b13042-mix-589382b-linux-x64-rocm-gfx1151.tar.gz
 SHA256=d5f5032b877438015d6ece84cad99c53dc62c2921bdd5d43b4498a8e95a5bc62
 SERVING_FILES=(check-ready.py check-endpoint.py download-model.py install-services.sh
   glm53.service glm53-download.service glm53-gateway.service)
-GATEWAY_FILES=(compose.yaml traefik-dynamic.yaml otelcol.yaml chat-archiver.py)
+GATEWAY_FILES=(compose.yaml traefik-dynamic.yaml otelcol.yaml chat-archiver.py request-normalizer.py)
 MIN_FREE_GIB=110
 PORT=8000
 BACKEND_PORT=8001

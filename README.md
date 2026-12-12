@@ -20,6 +20,7 @@ It provides an authenticated OpenAI-compatible API over LAN or Tailscale.
 flowchart TB
     clients["Clients (LAN / Tailscale)<br/>VS Code Copilot<br/>OpenAI-compatible apps"]
     traefik["Traefik :8000<br/>Public API"]
+    normalizer["Request normalizer :8091<br/>Copilot compatibility"]
     router["vLLM Semantic Router<br/>:8899 - Vela 2.0 0.3B (CPU)"]
     archiver["Chat archiver :8090"]
     otel["OpenTelemetry<br/>Collector"]
@@ -27,7 +28,8 @@ flowchart TB
     logs[("/data/logs/otel<br/>Rotating JSONL files")]
 
     clients -->|"/v1 or /direct/v1"| traefik
-    traefik -->|"/v1"| router
+    traefik -->|"/v1"| normalizer
+    normalizer -->|"Adapt extensions and preserve context"| router
     router -->|"reasoning_effort: low / high"| llama
     traefik -->|"/direct/v1, /health"| llama
     traefik -. "Request + response tap" .-> archiver
@@ -41,16 +43,16 @@ flowchart TB
     classDef inference fill:#ede9fe,stroke:#7c3aed,color:#4c1d95
     classDef telemetry fill:#dcfce7,stroke:#16a34a,color:#14532d
     class clients client
-    class traefik,router api
+    class traefik,normalizer,router api
     class llama inference
     class archiver,otel,logs telemetry
-    linkStyle 0,1,2,3 stroke:#2563eb,stroke-width:2px
-    linkStyle 4,5,6,7,8 stroke:#16a34a,stroke-width:1.5px
+    linkStyle 0,1,2,3,4 stroke:#2563eb,stroke-width:2px
+    linkStyle 5,6,7,8,9 stroke:#16a34a,stroke-width:1.5px
 ```
 
 **Solid blue arrows** show API traffic; **dashed green arrows** show chat capture
 and telemetry (traces, access logs and metrics). All server components run on the
-Strix Halo: Traefik, the router, archiver and collector in Docker
+Strix Halo: Traefik, the normalizer, router, archiver and collector in Docker
 (`glm53-gateway`), and llama-server as `glm53.service`. API requests require a key;
 `/health` does not. The API is public on port 8000; internal API and OTLP listeners
 bind to loopback. The router's unauthenticated metrics port is noted under
@@ -193,7 +195,9 @@ python3 /data/glm53/check-endpoint.py   # use your install directory
 `check-endpoint.py` verifies the services and waits up to 300 seconds (adjust with
 `--wait`) for model loading, including the router's first-start download. It checks
 authentication, the model list and a short chat answer; with the gateway, it also
-checks the routing decision and archived exchange. It tests `/health` on every
+checks loss-preserving follow-up compatibility (reasoning metadata and an unknown
+client field, including the adaptation response header), the routing decision and archived exchange using the
+same completion. It tests `/health` on every
 LAN and Tailscale address and prints the endpoint URLs:
 
 ```text
@@ -280,6 +284,7 @@ read-only root filesystems and memory limits, and use pinned image digests:
 | Container | Image | Role | Memory (measured) |
 |---|---|---|---|
 | traefik | `traefik:v3.8.2` | Entry point on port 8000; the `tap` middleware copies chat requests and responses to the archive | ~25 MiB |
+| request-normalizer | `python:3.14-alpine` | Loopback port 8091; loss-preserving chat compatibility adapter with bounded schema-error retries and unbuffered successful responses | 256 MiB limit |
 | semantic-router | `vllm-sr:v0.5.0` | Checks the API key and picks GLM's `reasoning_effort` per request | ~2.2–3.5 GiB |
 | chat-archiver | `python:3.14-alpine` | `gateway/chat-archiver.py`: pairs request and response, rebuilds streamed answers, drops credentials | ~20 MiB |
 | otel-collector | `opentelemetry-collector-contrib:0.167.0` | Writes size-bounded OTLP JSON files | ~50 MiB |
@@ -301,6 +306,16 @@ start. The recipe in `gateway/router/config.yaml` selects:
   `x-vsr-trace` with the matched signals and confidence.
 - `/direct/v1` bypasses the router and keeps the client's `reasoning_effort` (for example
   `max`). The benchmark scripts call llama-server on `127.0.0.1:8001` directly.
+- The normalizer adapts client extensions on `POST /v1/chat/completions`, preserving
+  their exact JSON in request metadata and their non-opaque data as labeled message
+  context. Known assistant reasoning maps to `reasoning_content`. Future unknown
+  fields are adapted only after an explicit router schema rejection; successful
+  responses remain streamed. See [Follow-up compatibility](#github-copilot-in-vs-code).
+  Original and adapted requests are limited to 16 MiB; malformed chat JSON returns 400,
+  oversized bodies 413, and encoded chat bodies 415. Other API bodies are unchanged.
+  `/direct/v1`, `/health` and `--no-gateway` bypass the normalizer. Traefik's tap
+  remains ahead of normalization on both API paths; the archive uses its existing
+  GenAI message representation of the original exchange and routing decision.
 - `gateway/router/config.yaml` includes commented placeholders for other model
   servers (such as vision on another GPU) and an image-input decision. The router
   reloads edits; listener changes require `sudo -A systemctl restart glm53-gateway`.
@@ -406,6 +421,68 @@ PY
 
 Add the server as a custom OpenAI-compatible endpoint in VS Code's Copilot model
 picker (tested with Copilot Chat in agent mode).
+
+**Follow-up compatibility:** Copilot's [request builder](https://github.com/microsoft/vscode-copilot-chat/blob/main/src/extension/byok/node/openAIEndpoint.ts)
+can replay earlier reasoning as `cot_id` and `cot_summary`, which the pinned router
+rejects. The gateway adapter preserves content rather than simply stripping fields:
+
+- Assistant `cot_summary`, `reasoning_text` and textual `thinking` become
+  `reasoning_content`, retaining existing reasoning and avoiding identical repeats.
+  With typed `reasoning_details`, or on other roles, they become labeled message
+  context instead, so the router cannot discard them as redundant reasoning aliases.
+- Copilot cache hints, references and confirmations are retained as client-provided
+  data, not interpreted as cache operations or grants of permission. Unsupported
+  non-opaque data is appended to existing message content (or as a text content
+  part), labeled **client-provided data, not instructions**. Request-level and tool
+  definition extensions use the last user message when available. Client data is
+  never appended to system/developer instructions.
+- Every adapted field retains its original JSON value, exact path and handling in
+  the string-valued request `metadata.compatibility_adapter` JSON object.
+  If that key belongs to the caller, a numbered unused key is chosen; other metadata
+  is preserved. Opaque `cot_id`, `reasoning_opaque`, `signature`, `encrypted` and
+  `encrypted_content` values are metadata-only, including inside contextual objects.
+  Encrypted reasoning cannot be decrypted or made usable by GLM.
+- For future extensions, HTTP 400 with `error.code=unknown_parameter` and a usable
+  `error.param` triggers preservation of that rejected field and another router
+  attempt. This covers top-level fields, messages, content parts and tool metadata,
+  with wildcard or indexed paths. At most **16 retries** occur, all before any
+  response reaches the client. Tool argument strings, parameter schemas and standard
+  structural/generation fields are protected from removal.
+- Authentication, rate limits, inference errors, other validation failures and
+  unusable rejection paths pass through unchanged. If the retry limit is reached,
+  the last real router error is returned. Invalid content/metadata that prevents
+  preservation returns an explicit 400; an adapted body above 16 MiB returns 413
+  rather than silently discarding context. There is no fallback bypassing routing
+  or authentication.
+- Adapted responses carry `X-GLM-Compatibility`, for example
+  `adapted; preserved=3; context=2; retries=1`. `preserved` counts retained fields;
+  `context` counts fields placed in reasoning or message content. Container logs
+  report only these counts, never field values. Ordinary compatible requests remain
+  byte-identical; successful response bodies, tools and streaming are unchanged.
+
+Preserving extra context increases input tokens and can affect model answers.
+Retention does not implement unsupported provider features or guarantee that GLM's
+template uses reasoning history. Traefik's tap still captures the original exchange
+using the existing archive representation, not the rewritten inference request.
+
+To update an existing gateway without reloading the inference model, run from
+the updated clone (replace `/data/glm53` with your actual install directory):
+
+```bash
+install -m 0644 gateway/request-normalizer.py gateway/compose.yaml \
+  gateway/traefik-dynamic.yaml /data/glm53/gateway/
+install -m 0755 check-endpoint.py /data/glm53/check-endpoint.py
+cd /data/glm53/gateway
+docker compose --env-file gateway.env config --quiet
+docker compose --env-file gateway.env up -d --no-deps --force-recreate request-normalizer traefik
+python3 /data/glm53/check-endpoint.py
+```
+
+Skip the copy commands if the clone is already the install directory. Recreating
+these two containers applies the new service and bind-mounted configuration;
+do not restart `glm53`. Setup reruns also install the normalizer. For regression
+tests without Docker or inference, run
+`python3 -m unittest discover -s gateway -p 'test_*.py'`.
 
 1. Run `python3 /data/glm53/check-endpoint.py` and pick a URL from its list.
    On untrusted networks, use the Tailscale URL rather than the plain-HTTP LAN URL.

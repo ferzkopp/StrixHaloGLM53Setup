@@ -139,10 +139,18 @@ def main():
     report(MODEL in ids, f"authenticated {models_url} lists {MODEL} ({status})")
 
     marker = "check-" + secrets.token_hex(6)
+    messages = [{"role": "user", "content": f"What is 17 times 23? Answer with the number. ({marker})"}]
+    if gateway:
+        messages = [
+            {"role": "user", "content": "Please answer the next arithmetic question."},
+            {"role": "assistant", "content": "Ready.", "cot_id": "copilot-compatibility-check",
+             "cot_summary": "The user will ask an arithmetic question.",
+             "client_context": {"text": "Continue with the arithmetic request."}},
+        ] + messages
     started = time.monotonic()
     status, body, headers = request(f"{local}/v1/chat/completions", key=key, timeout=600, with_headers=True, body={
         "model": MODEL,
-        "messages": [{"role": "user", "content": f"What is 17 times 23? Answer with the number. ({marker})"}],
+        "messages": messages,
         "max_tokens": 1024,
         "reasoning_effort": "low",
     })
@@ -156,6 +164,10 @@ def main():
             print(f"       {elapsed:.1f} s, decode {speed:.1f} tokens/s")
     report("391" in answer, f"chat completion answers 17 x 23 = 391 ({status}: {answer.strip()[:60]!r})")
     if gateway:
+        compatibility = headers.get("X-GLM-Compatibility", "")
+        report(status == 200 and all(part in compatibility for part in (
+            "preserved=3", "context=2", "retries=1",
+        )), f"loss-preserving compatibility adapter reports {compatibility!r} ({status})")
         decision = headers.get("x-vsr-selected-decision")
         report(bool(decision), f"semantic router chose decision {decision!r}")
         log_dir = Path(gateway.get("GLM_LOG_DIR", "/data/logs")) / "otel"
