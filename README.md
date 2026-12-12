@@ -14,9 +14,10 @@ The only hardware prerequisite is an **AMD Strix Halo device with 128 GB unified
 memory** (gfx1151).
 
 Use a small BIOS UMA reservation (tested: **2 GiB**), leaving at least 120 GiB
-visible to Linux. Allow **110 GiB free disk space** for the model, runtime and
-archive, plus additional space for optional benchmarks. Setup needs internet
-access and ordinary sudo authorization, not passwordless sudo.
+visible to Linux. Allow **110 GiB free disk space** in the install directory for the
+model, runtime and archive; setup checks this. Benchmarks need additional space in
+the clone. Setup needs internet access and ordinary sudo authorization, not
+passwordless sudo.
 
 ### OS prerequisites
 
@@ -47,70 +48,99 @@ ls -l /dev/kfd
 firmware or bootloader. Prepare those first and reboot if required. The downloaded
 runtime includes its ROCm libraries; no separate ROCm SDK installation is required.
 
-### Clone, prepare, download, install, reboot
+### Clone, install, reboot
 
 `git` must be available to clone; on Ubuntu install it with
 `sudo -A apt-get update && sudo -A apt-get install -y git` if needed.
 
-Run as the normal user who will own the installation, not as root. Choose a
-permanent clone location without spaces or special characters: services use its
-absolute path.
+Run as the normal user who will own the installation, not as root. The clone can
+live anywhere. `setup.sh` asks for an **install directory**: the default is
+`/data/glm53` when `/data` exists, otherwise the clone itself. Use a permanent
+absolute path without spaces or special characters, because the services use it.
+If the directory's parent is not writable, setup creates it with sudo and makes
+you its owner. The service runs as that owner.
 
 ```bash
-git clone https://github.com/ferzkopp/StrixHaloGLM53Setup.git glm53
-cd glm53
+git clone https://github.com/ferzkopp/StrixHaloGLM53Setup.git
+cd StrixHaloGLM53Setup
+
+# Optional read-only prerequisite check.
+./setup.sh --check
 
 # In a normal terminal, authorize sudo first (skip if askpass is configured).
 sudo -v
 
-# Install software prerequisites, verify/download the runtime, generate a fresh
-# API key, and configure the GTT ceiling. Does not start or enable services.
+# Full installation; asks for the install directory (or pass --dir DIR).
 ./setup.sh
-
-# Optional read-only prerequisite check (also available before setup).
-./setup.sh --check
-
-# Download all four pinned model shards; resume partial files and verify SHA256.
-python3 download-model.py
-
-# Install units for this clone and its owner, then enable inference at boot.
-./install-services.sh
-sudo -A systemctl enable glm53
-
-# Apply the GTT boot settings and start the enabled inference service.
-sudo -A reboot
 ```
 
-Model download can take an hour or more depending on the connection. Do not
-reboot until verification finishes. `glm53-download` is installed for manual
-recovery but deliberately **not enabled at boot**, so a large download cannot
-block startup.
+`setup.sh` performs these steps, in order:
 
-`setup.sh` can be rerun: it preserves an existing nonempty API key, verifies a
-cached runtime archive, and refuses to overwrite a conflicting GTT drop-in.
-It installs `ca-certificates`, `curl`, `git`, `python3` and `tar` through apt.
-Python 3.11 or newer is required. For unattended sudo prompts, the scripts use
-sudo's askpass mechanism (`sudo -A`); configure `SUDO_ASKPASS` for your environment,
-or authorize sudo first with `sudo -v` in your terminal.
+1. Installs `ca-certificates`, `curl`, `git`, `python3` and `tar` through apt.
+2. Copies the serving files (`check-ready.py`, `check-endpoint.py`, `download-model.py`,
+   `install-services.sh`, the unit templates and `server.env`) into the install
+   directory. It records that directory in the clone's `install-dir` file, which the
+   benchmark scripts read.
+3. Downloads the pinned runtime, verifies its SHA256 and extracts it to `runtime/`.
+4. Generates a fresh API key (`api-key`, mode 0600).
+5. Sets the listen address: `GLM_HOST=0.0.0.0` in `server.env`, or `127.0.0.1` with
+   `--local-only`. If ufw is active, it allows port 8000 from the private LAN ranges
+   and on `tailscale0` (see [Network access](#network-access)).
+6. Installs the GTT drop-in and runs `update-grub`.
+7. Downloads all four pinned model shards into `models/`. Partial files resume, and
+   each shard's SHA256 is verified.
+8. Installs the systemd units for the install directory and its owner and enables
+   `glm53` at boot.
+9. Summarizes what to expect after the reboot and offers to reboot.
+
+Model download can take an hour or more depending on the connection. If it is
+interrupted, rerun `./setup.sh` with the same directory to resume. Do not reboot
+until setup completes. `glm53-download` is installed for manual recovery but
+deliberately **not enabled at boot**, so a large download cannot block startup.
+
+`setup.sh` can be rerun with the same directory. It refreshes the scripts and units,
+preserves an existing nonempty API key and a locally edited `server.env` (except
+`GLM_HOST`), and verifies a cached runtime archive. It skips an already verified
+model revision and refuses to overwrite a conflicting GTT drop-in.
+Python 3.11 or newer is required. For sudo prompts, the scripts use sudo's askpass
+mechanism (`sudo -A`). Configure `SUDO_ASKPASS` for your environment, or authorize
+sudo first with `sudo -v` in your terminal; setup keeps that authorization alive
+during the download.
 
 The GTT drop-in sets a **120 GiB ceiling**, not a reservation. It assumes 4 KiB
 pages and requires a reboot. The inference service has a 116 GiB cgroup cap,
 no swap, and runs as the folder owner with the `render` and `video` supplementary
-groups. No network, firewall, sudoers or Docker changes are made by base setup.
+groups. Base setup makes no sudoers or Docker changes. Network changes are limited to
+the listen address and, only when ufw is already active, the port 8000 rules above.
 
 ### Verify after reboot
 
 ```bash
-cd glm53  # use the same clone location
-python3 check-ready.py
-systemctl status glm53 --no-pager
-curl --fail http://127.0.0.1:8000/health
+python3 /data/glm53/check-endpoint.py   # use your install directory
 ```
 
-The model took about 75 seconds to load in the measured installation. The
-readiness check refuses startup if GTT is below 110 GiB, available RAM is below
-108 GiB, or verified model files are missing. A refused start exits with code 78
-and does not restart in a loop. After fixing the cause, run
+`check-endpoint.py` checks that `glm53` is running and waits up to 300 seconds
+(`--wait`) for the model to load. It then checks that unauthenticated requests are
+rejected, that the authenticated model list includes `glm-5.3-flash`, and that a
+short chat completion returns the right answer. It tests `/health` on every LAN and
+Tailscale address and prints all endpoint URLs:
+
+```text
+Endpoint URLs (OpenAI-compatible, model glm-5.3-flash):
+  localhost                http://127.0.0.1:8000/v1
+  LAN (eth0)               http://192.168.1.20:8000/v1
+  Tailscale (MagicDNS)     http://<host>.<tailnet>.ts.net:8000/v1
+  Tailscale                http://100.x.y.z:8000/v1
+```
+
+It exits nonzero if any check fails. Remote URLs are tested from the server
+itself, so client-side firewalls or routing can still differ.
+
+The model took about 75 seconds to load in the measured installation. Before
+startup, `check-ready.py` refuses to start the service if GTT is below 110 GiB,
+available RAM is below 108 GiB, or verified model files are missing. Run it manually
+only while `glm53` is stopped, because the loaded model uses that memory. A refused
+start exits with code 78 and does not restart in a loop. After fixing the cause, run
 `sudo -A systemctl reset-failed glm53 && sudo -A systemctl start glm53`.
 If `/dev/kfd` is missing, update the OS kernel/firmware for Strix Halo before
 retrying setup. If memory is insufficient, reduce the BIOS UMA reservation and
@@ -168,25 +198,30 @@ Model download, if a re-download is ever needed:
 ```bash
 sudo -A systemctl start glm53-download   # or: restart after a failure
 journalctl -u glm53-download -f
-du -h models/UD-IQ2_XXS            # run from this folder
+du -h /data/glm53/models/UD-IQ2_XXS   # your install directory
 ```
 
 ## API
 
 | | |
 |---|---|
-| Endpoint | `http://127.0.0.1:8000/v1` |
+| Endpoint | `http://<host>:8000/v1`, where `<host>` is `127.0.0.1`, a LAN address or the Tailscale name/address (`check-endpoint.py` lists them) |
 | Model ID | `glm-5.3-flash` |
-| Key file | `api-key` in this folder (mode 0600; never commit or share it) |
+| Key file | `api-key` in the install directory (mode 0600; never commit or share it) |
 | Auth header | `Authorization: Bearer <key>` |
 
-- The server binds **only to IPv4 loopback**. No address discovery or network exposure is configured.
-- For remote access, use an SSH tunnel, for example `ssh -N -L 8000:127.0.0.1:8000 <ssh-host>`, and keep the client endpoint on localhost. Do not expose the HTTP listener directly to an untrusted network.
 - `/health` answers without a key; all other endpoints return 401 without a valid key.
 - `reasoning_effort` accepts only `low`, `high` and `max`. Any other value, such as `medium`, becomes `max`, which the model also uses by default.
 - For plain chat clients, pass `clear_thinking=true` so earlier reasoning isn't kept in the context.
 
-Local authenticated test that doesn't print the key (run from this folder):
+### Network access
+
+- By default the server listens on **all IPv4 interfaces** (`GLM_HOST=0.0.0.0` in `server.env`). It is reachable from the LAN and, if the host is on a tailnet, at `http://<host>.<tailnet>.ts.net:8000/v1` or its `100.x` address. Tailscale configuration is not changed.
+- Every API request still needs the key. LAN traffic is **plain HTTP**, so anyone on the LAN who can observe it can read the key and prompts. Use the Tailscale URL, which is WireGuard-encrypted, or an SSH tunnel on networks you do not trust.
+- If ufw is active during setup, it allows TCP port 8000 from `10.0.0.0/8`, `172.16.0.0/12` and `192.168.0.0/16`, and on `tailscale0`. Rules are tagged with the comment `glm53`. If ufw is inactive, nothing is changed. Setup warns when the host has a public IPv4 address and no active ufw firewall.
+- For loopback only, rerun `./setup.sh --dir <install directory> --local-only` and reboot (or restart `glm53`). You can also set `GLM_HOST=127.0.0.1` in `server.env` and restart. Remote access then needs an SSH tunnel, for example `ssh -N -L 8000:127.0.0.1:8000 <ssh-host>`.
+
+Local authenticated test that doesn't print the key (run from the install directory):
 
 ```bash
 python3 - <<'PY'
@@ -208,8 +243,10 @@ PY
 
 ## Tuning
 
-Edit `server.env`, then run `sudo -A systemctl restart glm53`.
+Edit `server.env` in the install directory, then run `sudo -A systemctl restart glm53`.
+Rerunning setup keeps your edits, except that it sets `GLM_HOST`.
 
+- `GLM_HOST` is the listen address: `0.0.0.0` for LAN and Tailscale, or `127.0.0.1` for local only.
 - `GLM_SPEC_TYPE=none` disables MTP. It saves about 4.2 GiB, but decode is about 27% slower.
 - `GLM_DRAFT_MAX=3` was the measured optimum; n=2 is slightly better at depth.
 - `GLM_CTX=524288` was validated without MTP (GTT 102.5 GiB), but not with MTP.
@@ -358,9 +395,10 @@ original installation. The original installation is not needed to use it.
 
 | Not in git | How to recreate |
 |---|---|
-| `runtime/` (about 706 MB) and `downloads/` | `./setup.sh` downloads the pinned archive, checks SHA256, and extracts it. |
-| `models/` (95 GB) | `python3 download-model.py` (pinned revision, checks size and SHA256 per shard). |
-| `api-key` | `./setup.sh` generates a fresh key with mode 0600. |
+| `runtime/` (about 706 MB) and `downloads/` | `./setup.sh` downloads the pinned archive into the install directory, checks SHA256, and extracts it. |
+| `models/` (95 GB) | `./setup.sh` (or `python3 download-model.py` in the install directory): pinned revision, checks size and SHA256 per shard. |
+| `api-key` | `./setup.sh` generates a fresh key with mode 0600 in the install directory. |
+| `install-dir` | `./setup.sh` records the install directory in the clone for the benchmark scripts. |
 | `bench/inspect_evals/` and the virtual environments | `bench/setup.sh` (Inspect Evals at a pinned commit, Copilot SDK adapter). |
 | `bench/judge.env`, `bench/copilot-judge/github-token` | Copy `bench/judge.env.example`; create a fine-grained PAT with "Copilot Requests" (mode 600). |
 | Raw benchmark logs (`*.eval`) | Not published: they contain benchmark questions (GPQA asks that its items stay offline). Only `bench/logs/*/summary.md` is included. |
@@ -368,10 +406,11 @@ original installation. The original installation is not needed to use it.
 
 `glm53.service` and `glm53-download.service` are systemd templates.
 `./install-services.sh --print` previews their rendered form without changing the
-system. Installation writes only these units and reloads systemd; it neither
-enables nor starts them. Rerun it if you move the clone. The only other base
-system configuration written by setup is `/etc/default/grub.d/99-glm53-gtt.cfg`,
-followed by `update-grub`. Review the scripts before granting sudo access.
+system. Setup renders them for the install directory, reloads systemd and enables
+`glm53`; it does not start them before the reboot. To move an installation, rerun
+`./setup.sh --dir <new directory>`. Base system configuration is limited to
+`/etc/default/grub.d/99-glm53-gtt.cfg` followed by `update-grub`, plus the `glm53`
+ufw rules if ufw is active. Review the scripts before granting sudo access.
 
 When copying into a newly cloned repository, copy **this folder's contents**,
 including `.gitignore`, rather than the old running installation. No repository
@@ -391,9 +430,12 @@ sudo -A systemctl daemon-reload
 sudo -A rm /etc/default/grub.d/99-glm53-gtt.cfg
 sudo -A update-grub
 # then reboot manually
+
+# Firewall rules (only if ufw was active during setup)
+sudo -A ufw status numbered   # delete the rules commented "glm53" with: sudo -A ufw delete <n>
 ```
 
-Downloaded files and your API key remain in the clone until you remove them.
+Downloaded files and your API key remain in the install directory until you remove them.
 Installed software packages are not uninstalled by these steps.
 
 ## References

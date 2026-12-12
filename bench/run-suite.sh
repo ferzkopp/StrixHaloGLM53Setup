@@ -12,6 +12,8 @@ set -u
 MODE=${1:-pilot}; shift || true
 BENCH=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(dirname "$BENCH")
+# Install directory recorded by setup.sh (api-key, server.env); defaults to the clone.
+GLM_DIR=${GLM_DIR:-$(cat "$ROOT/install-dir" 2>/dev/null || echo "$ROOT")}
 IE=$BENCH/inspect_evals
 BENCH_MODEL=${BENCH_MODEL:-openai-api/glm/glm-5.3-flash}
 JUDGE_MODEL=${JUDGE_MODEL:-$BENCH_MODEL}
@@ -25,7 +27,7 @@ mkdir -p "$LOGDIR"
 # max-effort answers at ~20 tok/s can take over an hour.
 export INSPECT_HTTP_REQUEST_TIMEOUT=${INSPECT_HTTP_REQUEST_TIMEOUT:-6000}
 export GLM_BASE_URL=${GLM_BASE_URL:-http://127.0.0.1:8000/v1}
-export GLM_API_KEY=${GLM_API_KEY:-$(cat "$ROOT/api-key")}
+export GLM_API_KEY=${GLM_API_KEY:-$(cat "$GLM_DIR/api-key")}
 [ -f "$BENCH/judge.env" ] && set -a && . "$BENCH/judge.env" && set +a
 
 # Copilot judge: start the localhost adapter for this run if it is not already up.
@@ -97,7 +99,7 @@ fi
 {
 echo "run=$RUN_ID mode=$MODE model=$BENCH_MODEL judge=$JUDGE_MODEL connections=$CONN start=$(date -Is)"
 echo "inspect_evals=$(git -C "$IE" rev-parse --short HEAD) inspect_ai=$("$IE/.venv/bin/inspect" --version)"
-echo "server.env: $(tr '\n' ' ' < "$ROOT/server.env" 2>/dev/null)"
+echo "server.env: $(tr '\n' ' ' < "$GLM_DIR/server.env" 2>/dev/null)"
 } | tee "$LOGDIR/run-info.txt"
 
 for entry in "${ENTRIES[@]}"; do

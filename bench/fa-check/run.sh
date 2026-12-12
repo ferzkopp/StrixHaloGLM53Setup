@@ -4,9 +4,10 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 ROOT=$(cd ../.. && pwd)
-RUN_USER=${GLM_USER:-$(stat -c %U "$ROOT")}
-R=$ROOT/runtime
-M=$ROOT/models/UD-IQ2_XXS/GLM-5.3-Flash-UD-IQ2_XXS-00001-of-00004.gguf
+GLM_DIR=${GLM_DIR:-$(cat "$ROOT/install-dir" 2>/dev/null || echo "$ROOT")}
+RUN_USER=${GLM_USER:-$(stat -c %U "$GLM_DIR")}
+R=$GLM_DIR/runtime
+M=$GLM_DIR/models/UD-IQ2_XXS/GLM-5.3-Flash-UD-IQ2_XXS-00001-of-00004.gguf
 if [ ! -s wiki.test.raw ]; then
   echo "Provide the WikiText-2 raw test split as bench/fa-check/wiki.test.raw (see README)." >&2
   exit 1

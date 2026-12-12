@@ -1,5 +1,6 @@
 # Secrets (never commit)
 api-key
+install-dir
 bench/copilot-judge/github-token
 bench/judge.env
 

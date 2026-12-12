@@ -1,7 +1,8 @@
 #!/bin/bash
 # Render the systemd unit templates (glm53.service, glm53-download.service) for this
-# host and install them. Discovered values (override via environment):
-#   GLM_DIR      this folder
+# host and install them. setup.sh runs this from the install directory. Discovered
+# values (override via environment):
+#   GLM_DIR      this folder (the install directory)
 #   GLM_USER     owner of this folder (the service user)
 # Usage: ./install-services.sh            install to /etc/systemd/system + daemon-reload
 #        ./install-services.sh --print    render to stdout only
@@ -29,6 +30,10 @@ if [ "${1:-}" != --print ]; then
       exit 1
     fi
   done
+  if ! grep -q '^GLM_HOST=[0-9.]\+$' "$GLM_DIR/server.env"; then
+    echo "server.env needs GLM_HOST (0.0.0.0 for LAN/Tailscale, 127.0.0.1 for local only)." >&2
+    exit 1
+  fi
 fi
 echo "GLM_DIR=$GLM_DIR GLM_USER=$GLM_USER" >&2
 for unit in glm53.service glm53-download.service; do

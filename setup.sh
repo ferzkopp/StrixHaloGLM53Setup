@@ -1,11 +1,25 @@
 #!/bin/bash
-# Prepare the host and pinned runtime; model download and service activation are separate.
+# Install GLM-5.3-Flash into an install directory: host prerequisites, pinned runtime,
+# API key, GTT boot settings, pinned model download, and systemd units (glm53 enabled
+# at boot). Only the serving files are copied there; the clone records the location in
+# its install-dir file for the benchmark scripts. Nothing is started before the reboot.
+# The API listens on all interfaces (LAN and Tailscale, API key required) unless
+# --local-only is given; an active ufw firewall gets matching port 8000 rules.
+# Usage: ./setup.sh [--dir DIR] [--local-only]   install (asks for DIR interactively)
+#        ./setup.sh --check                      read-only host prerequisite check
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")" && pwd)
 ARCHIVE=app-b13042-mix-589382b-linux-x64-rocm-gfx1151.tar.gz
 SHA256=d5f5032b877438015d6ece84cad99c53dc62c2921bdd5d43b4498a8e95a5bc62
+SERVING_FILES=(check-ready.py check-endpoint.py download-model.py install-services.sh
+  glm53.service glm53-download.service)
+MIN_FREE_GIB=110
+PORT=8000
+PRIVATE_RANGES=(10.0.0.0/8 172.16.0.0/12 192.168.0.0/16)
+if [ -d /data ]; then DEFAULT_DIR=/data/glm53; else DEFAULT_DIR=$ROOT; fi
 
 fail() { echo "Setup failed: $*" >&2; exit 1; }
+usage() { fail "Usage: $0 [--dir DIR] [--local-only] | --check"; }
 
 check_hardware() {
   [ "$(uname -m)" = x86_64 ] || fail "An x86_64 Strix Halo host is required."
@@ -35,25 +49,126 @@ check_software() {
   echo "GTT must be at least 110 GiB after reboot; check-ready.py also checks free RAM and model files."
 }
 
-case "${1:-}" in
-  --check)
-    [ $# = 1 ] || fail "Usage: $0 [--check]"
-    check_hardware
-    check_software
-    exit 0
-    ;;
-  "") ;;
-  *) fail "Usage: $0 [--check]" ;;
-esac
+choose_dir() {
+  if [ -z "$TARGET" ]; then
+    if [ -t 0 ]; then
+      read -r -p "Install directory [$DEFAULT_DIR]: " TARGET || TARGET=
+    fi
+    TARGET=${TARGET:-$DEFAULT_DIR}
+  fi
+  TARGET=$(realpath -m -- "${TARGET/#\~/$HOME}")
+  [[ "$TARGET" =~ ^/[A-Za-z0-9_./-]+$ && "$TARGET" != / ]] ||
+    fail "Use an absolute install directory without spaces or special characters (got '$TARGET')."
+  echo "Install directory: $TARGET"
+}
 
+prepare_dir() {
+  local user group
+  user=$(id -un)
+  group=$(id -gn)
+  if [ ! -d "$TARGET" ]; then
+    [ ! -e "$TARGET" ] || fail "$TARGET exists and is not a directory."
+    mkdir -p "$TARGET" 2>/dev/null || sudo -A install -d -m 0755 -o "$user" -g "$group" "$TARGET"
+  fi
+  [ "$(stat -c %U "$TARGET")" = "$user" ] && [ -w "$TARGET" ] ||
+    fail "$TARGET must be owned and writable by $user, who will run the services."
+}
+
+check_space() {
+  local avail_kib present_kib=0
+  [ ! -f "$TARGET/models/verified" ] || return 0
+  avail_kib=$(df --output=avail -k "$TARGET" | tail -n 1)
+  [ ! -d "$TARGET/models" ] || present_kib=$(du -sk "$TARGET/models" | cut -f 1)
+  [ $((avail_kib + present_kib)) -ge $((MIN_FREE_GIB * 1024 * 1024)) ] ||
+    fail "$TARGET needs about $MIN_FREE_GIB GiB free for the model and runtime ($((avail_kib / 1024 / 1024)) GiB available)."
+}
+
+install_files() {
+  local file mode
+  if [ "$TARGET" != "$ROOT" ]; then
+    for file in "${SERVING_FILES[@]}"; do
+      mode=0644
+      [ ! -x "$ROOT/$file" ] || mode=0755
+      install -m "$mode" "$ROOT/$file" "$TARGET/$file"
+    done
+    if [ ! -e "$TARGET/server.env" ]; then
+      install -m 0644 "$ROOT/server.env" "$TARGET/server.env"
+    elif ! cmp -s "$ROOT/server.env" "$TARGET/server.env"; then
+      echo "Keeping the existing $TARGET/server.env; it differs from $ROOT/server.env."
+    fi
+  fi
+  echo "$TARGET" > "$ROOT/install-dir"
+}
+
+set_listen_host() {
+  local host=0.0.0.0
+  [ "$LAN" = 1 ] || host=127.0.0.1
+  if grep -q '^GLM_HOST=' server.env; then
+    sed -i "s/^GLM_HOST=.*/GLM_HOST=$host/" server.env
+  else
+    echo "GLM_HOST=$host" >> server.env
+  fi
+}
+
+configure_firewall() {
+  local range
+  [ "$LAN" = 1 ] || return 0
+  if command -v ufw >/dev/null && sudo -A ufw status | grep -q '^Status: active'; then
+    for range in "${PRIVATE_RANGES[@]}"; do
+      sudo -A ufw allow proto tcp from "$range" to any port "$PORT" comment glm53
+    done
+    sudo -A ufw allow in on tailscale0 proto tcp to any port "$PORT" comment glm53
+  elif python3 - <<'PY'
+import ipaddress, json, subprocess, sys
+links = json.loads(subprocess.run(["ip", "-4", "-j", "addr", "show"], capture_output=True,
+                                  text=True, check=True).stdout)
+sys.exit(0 if any(ipaddress.ip_address(a["local"]).is_global
+                  for link in links for a in link.get("addr_info", [])) else 1)
+PY
+  then
+    echo "WARNING: this host has a public IPv4 address and no active ufw firewall; port $PORT" \
+      "will be reachable from the internet (API key still required). Use --local-only or a firewall." >&2
+  fi
+}
+
+TARGET=
+LAN=1
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --check)
+      [ $# = 1 ] && [ -z "$TARGET" ] && [ "$LAN" = 1 ] || usage
+      check_hardware
+      check_software
+      exit 0
+      ;;
+    --dir)
+      [ $# -ge 2 ] && [ -n "$2" ] || usage
+      TARGET=$2
+      shift 2
+      ;;
+    --local-only) LAN=0; shift ;;
+    *) usage ;;
+  esac
+done
+
+[ "$(id -u)" != 0 ] || fail "Run setup as the normal user who will own the installation, not as root."
 check_hardware
+choose_dir
 command -v apt-get >/dev/null || fail "Automatic dependency installation supports Ubuntu/Debian with apt-get."
 command -v sudo >/dev/null || fail "sudo is required to install host prerequisites."
 sudo -A apt-get update
 sudo -A apt-get install -y ca-certificates curl git python3 tar
 check_software
+# Keep the sudo timestamp alive during the long model download (no effect with askpass).
+while sudo -n -v 2>/dev/null; do sleep 60; done >/dev/null 2>&1 &
+SUDO_KEEPALIVE=$!
+trap 'kill "$SUDO_KEEPALIVE" 2>/dev/null || true' EXIT
 
-cd "$ROOT"
+prepare_dir
+check_space
+install_files
+
+cd "$TARGET"
 mkdir -p downloads runtime models
 if [ ! -f "downloads/$ARCHIVE" ]; then
   curl --fail --location --retry 8 --continue-at - \
@@ -72,13 +187,54 @@ if [ ! -e api-key ]; then
 fi
 [ -s api-key ] || fail "api-key is empty; remove it and rerun setup."
 chmod 600 api-key
+set_listen_host
+configure_firewall
 
 GTT_CONFIG=/etc/default/grub.d/99-glm53-gtt.cfg
-if [ -e "$GTT_CONFIG" ] && ! cmp -s 99-glm53-gtt.cfg "$GTT_CONFIG"; then
+if [ -e "$GTT_CONFIG" ] && ! cmp -s "$ROOT/99-glm53-gtt.cfg" "$GTT_CONFIG"; then
   fail "$GTT_CONFIG already exists with different settings; reconcile it manually before continuing."
 fi
-sudo -A install -D -m 0644 99-glm53-gtt.cfg "$GTT_CONFIG"
+sudo -A install -D -m 0644 "$ROOT/99-glm53-gtt.cfg" "$GTT_CONFIG"
 sudo -A update-grub
-echo "Setup complete. Next: python3 download-model.py"
-echo "Then: ./install-services.sh && sudo -A systemctl enable glm53"
-echo "Finally reboot to apply GTT settings and start inference. Nothing has been started yet."
+
+REVISION=$(python3 -c 'import runpy, sys; print(runpy.run_path(sys.argv[1])["REVISION"])' download-model.py)
+if [ "$(cat models/verified 2>/dev/null)" = "$REVISION" ]; then
+  echo "Model revision $REVISION is already verified; skipping download."
+else
+  echo "Downloading the pinned model (about 95 GiB); this can take an hour or more. Rerun setup to resume."
+  python3 -u download-model.py
+fi
+
+GLM_DIR="$TARGET" ./install-services.sh
+sudo -A systemctl enable glm53
+if systemctl is-active --quiet glm53; then
+  STATE="glm53 is enabled at boot and currently running; the reboot applies the updated units."
+else
+  STATE="glm53 is enabled at boot; nothing has been started yet."
+fi
+if [ "$LAN" = 1 ]; then
+  ACCESS="reachable from localhost, the LAN and Tailscale"
+else
+  ACCESS="reachable from localhost only (--local-only)"
+fi
+
+cat <<EOF
+
+Setup complete. Installation: $TARGET (service user $(id -un)).
+$STATE After a reboot:
+  - The kernel applies the 120 GiB GTT ceiling.
+  - glm53 starts automatically, checks GTT, free RAM and model files, then loads the
+    model (about 75 seconds). /health returns 503 while loading and 200 when ready.
+  - The API serves model glm-5.3-flash on port $PORT, $ACCESS.
+    The key is in $TARGET/api-key; tuning settings are in $TARGET/server.env.
+After the reboot, test the endpoint and list its URLs with:
+  python3 $TARGET/check-endpoint.py
+Logs: journalctl -u glm53 -f
+EOF
+if [ -t 0 ]; then
+  read -r -p "Reboot now? [y/N] " answer || answer=
+  case "$answer" in
+    [Yy]*) sudo -A systemctl reboot; exit 0 ;;
+  esac
+fi
+echo "Reboot when ready: sudo -A reboot"

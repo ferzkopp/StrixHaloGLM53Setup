@@ -23,7 +23,7 @@ ExecStart=@GLM_DIR@/runtime/llama-server \
     --spec-type ${GLM_SPEC_TYPE} --spec-draft-n-max ${GLM_DRAFT_MAX} --spec-draft-p-min 0.75 \
     --jinja --reasoning-effort low \
     --temp 1.0 --top-p 0.95 --top-k 0 --min-p 0 \
-    --host 127.0.0.1 --port 8000 \
+    --host ${GLM_HOST} --port 8000 \
     --api-key-file @GLM_DIR@/api-key \
     --metrics --no-webui --no-agent
 Restart=on-failure
