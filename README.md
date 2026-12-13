@@ -138,6 +138,12 @@ sudo -v
 Options:
 
 - `--local-only`: bind the API to loopback.
+- `--tailscale-only` (gateway only): accept API requests only from Tailscale
+  (`100.64.0.0/10`) and localhost; see [Network access](#network-access). Setup
+  checks for a connected `tailscale0` interface.
+- `--with-vanta [--vanta-token FILE]` (gateway only, off by default): route `/mcp` and
+  `/vanta/` to a [VantaMCPd](https://github.com/ferzkopp/VantaMCPd) HTTP daemon already
+  running on this host; see [VantaMCPd](#vantamcpd-cluster-tools-over-mcp-optional).
 - `--no-gateway`: serve directly on port 8000, without Docker, routing or archive.
 - `--log-dir DIR`: log directory (default: `/data/logs` if `/data` exists,
   otherwise `logs/` in the install directory).
@@ -156,7 +162,8 @@ Options:
 5. Sets the listen addresses. With the gateway, llama-server listens on `127.0.0.1:8001`
    and Traefik on port 8000 of all interfaces (`127.0.0.1` with `--local-only`); without
    it, llama-server listens on port 8000 itself. If ufw is active, it allows port 8000
-   from the private LAN ranges and on `tailscale0` (see [Network access](#network-access)).
+   from the private LAN ranges and on `tailscale0` (see [Network access](#network-access));
+   with `--tailscale-only`, only on `tailscale0`.
 6. Writes `gateway/gateway.env` and pulls the pinned gateway images (see
    [Gateway](#gateway-semantic-routing-and-chat-archive)).
 7. Installs the GTT drop-in and runs `update-grub`.
@@ -198,7 +205,9 @@ authentication, the model list and a short chat answer; with the gateway, it als
 checks loss-preserving follow-up compatibility (reasoning metadata and an unknown
 client field, including the adaptation response header), the routing decision and archived exchange using the
 same completion. It tests `/health` on every
-LAN and Tailscale address and prints the endpoint URLs:
+LAN and Tailscale address and prints the endpoint URLs. With `--tailscale-only`, it
+also checks that LAN addresses reject API requests (403) while Tailscale addresses
+pass, and lists only the Tailscale URLs:
 
 ```text
 Endpoint URLs (OpenAI-compatible, model glm-5.3-flash):
@@ -288,6 +297,7 @@ read-only root filesystems and memory limits, and use pinned image digests:
 | semantic-router | `vllm-sr:v0.5.0` | Checks the API key and picks GLM's `reasoning_effort` per request | ~2.2–3.5 GiB |
 | chat-archiver | `python:3.14-alpine` | `gateway/chat-archiver.py`: pairs request and response, rebuilds streamed answers, drops credentials | ~20 MiB |
 | otel-collector | `opentelemetry-collector-contrib:0.167.0` | Writes size-bounded OTLP JSON files | ~50 MiB |
+| vanta-auth (`--with-vanta` only) | `python:3.14-alpine` | Loopback port 8093; `gateway/vanta-auth.py` forwardAuth check for the VantaMCPd routes | 64 MiB limit |
 
 The whole gateway uses about 2.5–4 GiB of the roughly 13 GiB left after GLM loads.
 
@@ -367,6 +377,103 @@ cd /data/glm53/gateway && docker compose --env-file gateway.env ps   # your inst
 The router's Prometheus metrics listen on port 9190 of all interfaces (no key); its
 management API listens on `127.0.0.1:8898`.
 
+## VantaMCPd: cluster tools over MCP (optional)
+
+[VantaMCPd](https://github.com/ferzkopp/VantaMCPd) lets an agent manage LAN nodes over
+SSH. With `--with-vanta`, the gateway publishes it next to the model, so a Tailscale
+client such as VS Code uses both from one host. Setup does not install VantaMCPd.
+
+**Prerequisite:** run VantaMCPd's own Linux HTTP service on this host. The daemon must
+listen on `127.0.0.1:8092` (MCP) and `127.0.0.1:7420` (dashboard), and its token must be
+in `~/.config/vanta/http-token` (mode 0600). Enroll the nodes with Vanta's tools.
+
+```bash
+./setup.sh --dir /data/glm53 --with-vanta   # plus your other options; --vanta-token FILE for another path
+sudo -A systemctl restart glm53-gateway
+python3 /data/glm53/check-endpoint.py       # checks /mcp and /vanta/ and prints the URLs
+```
+
+| Path | Upstream | Access |
+|---|---|---|
+| `/mcp` | `127.0.0.1:8092/mcp` (Streamable HTTP) | `Authorization: Bearer <token>`, checked by `vanta-auth` and again by Vanta |
+| `/vanta/` | `127.0.0.1:7420/`, prefix removed | Browser Basic authentication: any user name, the token as password |
+
+- Both paths accept only Tailscale (`100.64.0.0/10`) and localhost clients, whatever the
+  model API's access mode. Other sources get 403 before authentication.
+- `/vanta` redirects to `/vanta/`. Traefik sends `Host: 127.0.0.1`, which Vanta requires,
+  and removes the Basic credentials before they reach the dashboard.
+- Vanta requests are not chat-archived. Vanta keeps its own audit log, and Traefik's
+  access log covers both paths.
+- The token gives root access to every enrolled node. Never commit it.
+  `vanta-auth` mounts the token file read-only.
+- Add the printed values to Vanta's inventory and restart `vantamcpd`:
+  `"monitoring": {"trustedOrigins": ["http://<host>.<tailnet>.ts.net:8000"],
+  "publicUrl": "http://<host>.<tailnet>.ts.net:8000/vanta/"}`. Then Vanta's
+  `cluster_monitor` tool links to the gateway dashboard.
+
+VS Code (`.vscode/mcp.json` or the user MCP configuration):
+
+```json
+{
+  "inputs": [{ "type": "promptString", "id": "vanta-key", "description": "VantaMCPd token", "password": true }],
+  "servers": {
+    "vanta": {
+      "type": "http",
+      "url": "http://<host>.<tailnet>.ts.net:8000/mcp",
+      "headers": { "Authorization": "Bearer ${input:vanta-key}" }
+    }
+  }
+}
+```
+
+Keep tool approval on for Vanta tools. Their results (command output, file contents and
+host names) enter the model context and the chat archive. Rerunning setup without
+`--with-vanta` removes the routes. Stop VantaMCPd separately.
+
+- `${input:...}` prompts work in local VS Code chat sessions. Copilot CLI and background
+  sessions cannot resolve them; there, put the literal key in the header.
+- Use the **user** MCP configuration (**MCP: Open User Configuration**) for a literal
+  key, not a project's `.vscode/mcp.json`.
+
+Working configuration with a literal key, used for every session type. It is shown here
+in a `.vscode/mcp.json`; the user MCP configuration takes the same entry.
+
+```json
+{
+  "servers": {
+    "vanta-http": {
+      "type": "http",
+      "url": "http://<tailscale-ip>:8000/mcp",
+      "headers": {
+        "Authorization": "Bearer <vanta-token>"
+      }
+    }
+  }
+}
+```
+
+- Replace `<tailscale-ip>` with the Tailscale address or MagicDNS name printed by
+  `check-endpoint.py`.
+- Replace `<vanta-token>` with the content of `~/.config/vanta/http-token`.
+- In a project folder, add `.vscode/mcp.json` to `.gitignore` before saving the key.
+- A wrong or empty key returns 401. VS Code then attempts an OAuth sign-in, which fails
+  with "Failed to fetch authorization server metadata". Vanta uses no OAuth; fix the key.
+
+Rotate the token (for example after it was exposed) on the Strix Halo:
+
+```bash
+(umask 077; openssl rand -hex 32 > ~/.config/vanta/http-token.new) && mv ~/.config/vanta/http-token.new ~/.config/vanta/http-token
+sudo -A systemctl restart vantamcpd glm53-gateway
+cat ~/.config/vanta/http-token   # prints the new key; run it only in a private terminal
+```
+
+- The new file is created with mode 0600 and replaces the old one atomically.
+- Both services read the token only at startup: `vantamcpd` checks MCP requests, and
+  `vanta-auth` checks the gateway routes. Restarting the gateway also recreates
+  `vanta-auth`'s mount of the replaced file.
+- Enter the printed key in each MCP client, restart `vanta-http` there, and log in to
+  the dashboard again.
+
 ## API
 
 | | |
@@ -393,6 +500,17 @@ management API listens on `127.0.0.1:8898`.
 - If ufw is active, setup allows TCP 8000 from `10.0.0.0/8`, `172.16.0.0/12` and
   `192.168.0.0/16`, and on `tailscale0`, with rules tagged `glm53`. Inactive ufw
   is left unchanged. Setup warns about public IPv4 addresses without active ufw.
+- **Tailscale only:** rerun `./setup.sh --dir <install directory> --tailscale-only`
+  and restart `glm53-gateway`.
+  - Traefik answers API requests (`/v1`, `/direct/v1`) from other sources with 403
+    before authentication or archiving. It accepts only `100.64.0.0/10` and `127.0.0.1`.
+    `/health` stays open.
+  - If ufw is active, setup removes the LAN-range port 8000 rules and keeps only the
+    `tailscale0` rule.
+  - The mode is `GLM_ACCESS=tailscale` in `gateway/gateway.env`. Rerunning setup
+    without the option restores LAN access, as with `--local-only`.
+  - Clients that reach the host's LAN address through a Tailscale subnet router
+    arrive with a LAN source address and are rejected; use the host's Tailscale address.
 - For loopback only, rerun `./setup.sh --dir <install directory> --local-only`
   and reboot (or restart `glm53` and `glm53-gateway`). For remote access, tunnel
   with `ssh -N -L 8000:127.0.0.1:8000 <ssh-host>`.
@@ -437,9 +555,13 @@ rejects. The gateway adapter preserves content rather than simply stripping fiel
   definition extensions use the last user message when available. Client data is
   never appended to system/developer instructions.
 - Every adapted field retains its original JSON value, exact path and handling in
-  the string-valued request `metadata.compatibility_adapter` JSON object.
-  If that key belongs to the caller, a numbered unused key is chosen; other metadata
-  is preserved. Opaque `cot_id`, `reasoning_opaque`, `signature`, `encrypted` and
+  the string-valued request `metadata.compatibility_adapter` JSON object. Above
+  8 KiB, that value becomes `{"chunks": ["compatibility_adapter_2", ...]}`:
+  concatenate the named metadata values in order, then parse the resulting JSON.
+  Chunks never split UTF-8 characters and are each at most 8 KiB. All adapter keys
+  use unused numbered names when necessary; caller-owned metadata is never
+  overwritten, including across schema-error retries. Opaque `cot_id`,
+  `reasoning_opaque`, `signature`, `encrypted` and
   `encrypted_content` values are metadata-only, including inside contextual objects.
   Encrypted reasoning cannot be decrypted or made usable by GLM.
 - For future extensions, HTTP 400 with `error.code=unknown_parameter` and a usable
@@ -451,14 +573,24 @@ rejects. The gateway adapter preserves content rather than simply stripping fiel
 - Authentication, rate limits, inference errors, other validation failures and
   unusable rejection paths pass through unchanged. If the retry limit is reached,
   the last real router error is returned. Invalid content/metadata that prevents
-  preservation returns an explicit 400; an adapted body above 16 MiB returns 413
-  rather than silently discarding context. There is no fallback bypassing routing
-  or authentication.
+  preservation returns an explicit 400. Adapted metadata respects the pinned
+  router's UTF-8 byte limits: 256-byte keys, 8 KiB values, 256 entries and 64 KiB
+  total, including caller metadata, chunk keys and the manifest. Preservation that
+  cannot fit the aggregate or entry budget returns 413, as does an adapted body
+  above 16 MiB, rather than silently discarding context. There is no fallback
+  bypassing routing or authentication.
 - Adapted responses carry `X-GLM-Compatibility`, for example
   `adapted; preserved=3; context=2; retries=1`. `preserved` counts retained fields;
-  `context` counts fields placed in reasoning or message content. Container logs
-  report only these counts, never field values. Ordinary compatible requests remain
-  byte-identical; successful response bodies, tools and streaming are unchanged.
+  `context` counts fields placed in reasoning or message content. For every adapted
+  upstream attempt, container logs also emit structured `normalizer: normalized`
+  size diagnostics and `normalizer: upstream` HTTP status records. Both carry the
+  same request ID (the incoming `X-Request-ID`, bounded to 128 characters, or a
+  generated ID) and one-based attempt number. Diagnostics include body bytes,
+  preserved/context counts, metadata entry/byte totals and ordered per-entry
+  key/value byte sizes with an adapter-ownership flag. Prompts, metadata values,
+  caller key names and credentials are never logged. Ordinary compatible requests
+  remain byte-identical; successful response bodies, tools and streaming are
+  unchanged.
 
 Preserving extra context increases input tokens and can affect model answers.
 Retention does not implement unsupported provider features or guarantee that GLM's
@@ -470,7 +602,7 @@ the updated clone (replace `/data/glm53` with your actual install directory):
 
 ```bash
 install -m 0644 gateway/request-normalizer.py gateway/compose.yaml \
-  gateway/traefik-dynamic.yaml /data/glm53/gateway/
+  gateway/traefik-dynamic.yaml gateway/vanta-auth.py /data/glm53/gateway/
 install -m 0755 check-endpoint.py /data/glm53/check-endpoint.py
 cd /data/glm53/gateway
 docker compose --env-file gateway.env config --quiet

@@ -2,10 +2,13 @@
 """Post-reboot endpoint test: service state, health, authentication, a short chat
 completion, and reachability of the localhost, LAN and Tailscale URLs. With the gateway
 (gateway/gateway.env present) it also checks glm53-gateway, the routing decision, the
-unrouted /direct path and the OpenTelemetry chat archive.
+unrouted /direct path and the OpenTelemetry chat archive. With --tailscale-only it checks
+that LAN addresses reject API requests while Tailscale addresses pass. With --with-vanta it
+checks the /mcp and /vanta/ routes to VantaMCPd.
 Usage: python3 check-endpoint.py [--wait SECONDS]   (default: wait up to 300 s for loading)
 """
 import argparse
+import base64
 import ipaddress
 import json
 import secrets
@@ -29,13 +32,14 @@ def report(ok, message):
         failures.append(message)
 
 
-def request(url, key=None, body=None, timeout=10, with_headers=False):
-    headers = {"Content-Type": "application/json"}
+def request(url, key=None, body=None, timeout=10, with_headers=False, headers=None, method=None):
+    headers = {"Content-Type": "application/json", **(headers or {})}
     if key:
         headers["Authorization"] = "Bearer " + key
     data = json.dumps(body).encode() if body is not None else None
     try:
-        with urllib.request.urlopen(urllib.request.Request(url, data, headers), timeout=timeout) as r:
+        with urllib.request.urlopen(urllib.request.Request(url, data, headers, method=method),
+                                    timeout=timeout) as r:
             result = r.status, r.read(), r.headers
     except urllib.error.HTTPError as error:
         result = error.code, error.read(), error.headers
@@ -98,6 +102,31 @@ def tailscale_names():
     return (self.get("DNSName") or "").rstrip(".") or None, ipv4
 
 
+def check_vanta(base, token_file):
+    try:
+        token = Path(token_file).read_text().strip()
+    except OSError as error:
+        report(False, f"Vanta token {token_file} is readable ({error.strerror})")
+        return
+    status, _, headers = request(f"{base}/mcp", body={}, with_headers=True)
+    report(status == 401 and "Bearer" in headers.get("WWW-Authenticate", ""),
+           f"/mcp without the Vanta token is rejected ({status})")
+    initialize = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+        "protocolVersion": "2025-06-18", "capabilities": {},
+        "clientInfo": {"name": "check-endpoint", "version": "1"}}}
+    status, body, headers = request(f"{base}/mcp", key=token, body=initialize, with_headers=True,
+                                    headers={"Accept": "application/json, text/event-stream"})
+    report(status == 200 and b'"vantamcpd"' in body, f"/mcp initialize reaches VantaMCPd ({status})")
+    if headers.get("Mcp-Session-Id"):
+        request(f"{base}/mcp", key=token, method="DELETE",
+                headers={"Mcp-Session-Id": headers["Mcp-Session-Id"]})
+    status, _ = request(f"{base}/vanta/")
+    report(status == 401, f"/vanta/ without credentials is rejected ({status})")
+    basic = "Basic " + base64.b64encode(b"vanta:" + token.encode()).decode()
+    status, body = request(f"{base}/vanta/api/summary", headers={"Authorization": basic})
+    report(status == 200 and b'"nodes"' in body, f"/vanta/ dashboard answers with Basic credentials ({status})")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--wait", type=int, default=300, help="seconds to wait for model loading")
@@ -107,6 +136,8 @@ def main():
     backend = f"http://127.0.0.1:{server.get('GLM_PORT', PORT)}"
     local = f"http://127.0.0.1:{PORT}"
     host = gateway.get("GLM_PUBLIC_HOST") if gateway else server.get("GLM_HOST", "127.0.0.1")
+    tailscale_only = gateway.get("GLM_ACCESS") == "tailscale"
+    vanta = gateway.get("GLM_VANTA") == "1"
 
     units = ["glm53", "glm53-gateway"] if gateway else ["glm53"]
     for unit in units:
@@ -173,21 +204,39 @@ def main():
         log_dir = Path(gateway.get("GLM_LOG_DIR", "/data/logs")) / "otel"
         path = find_archived(log_dir, marker, time.monotonic() + 30)
         report(path is not None, f"chat archive recorded the exchange ({path or log_dir})")
+    if vanta:
+        check_vanta(local, gateway.get("VANTA_TOKEN_FILE", ""))
 
     urls = [("localhost", f"{local}/v1")]
     if host == "127.0.0.1":
         print("\nLAN and Tailscale access are disabled (local-only listen address).")
     else:
-        urls += [(f"LAN ({name})", f"http://{ip}:{PORT}/v1") for name, ip in lan_addresses()]
+        lan = [(f"LAN ({name})", f"http://{ip}:{PORT}/v1") for name, ip in lan_addresses()]
         dns_name, tailscale_ips = tailscale_names()
-        if dns_name:
-            urls.append(("Tailscale (MagicDNS)", f"http://{dns_name}:{PORT}/v1"))
-        urls += [("Tailscale", f"http://{ip}:{PORT}/v1") for ip in tailscale_ips]
-        if not dns_name and not tailscale_ips:
+        tailnet = [("Tailscale (MagicDNS)", f"http://{dns_name}:{PORT}/v1")] if dns_name else []
+        tailnet += [("Tailscale", f"http://{ip}:{PORT}/v1") for ip in tailscale_ips]
+        if not tailnet and tailscale_only:
+            report(False, "Tailscale is not connected; --tailscale-only leaves no remote URL")
+        elif not tailnet:
             print("\nTailscale is not installed or not connected; no tailnet URL.")
-        for label, url in urls[1:]:
+        for label, url in lan + tailnet:
             status, _ = request(url.removesuffix("/v1") + "/health", timeout=5)
             report(status == 200, f"{label} URL answers /health ({status or 'unreachable'})")
+        if tailscale_only:
+            for label, url in lan:
+                status, _ = request(f"{url}/models", timeout=5)
+                report(status == 403, f"{label} URL rejects API requests ({status or 'unreachable'}; --tailscale-only)")
+            for label, url in tailnet:
+                status, _ = request(f"{url}/models", timeout=5)
+                report(status == 401, f"{label} URL passes the Tailscale allowlist ({status or 'unreachable'} without key)")
+            urls += tailnet
+        else:
+            urls += lan + tailnet
+        if vanta:
+            for (label, url), expected in [(entry, 403) for entry in lan] + [(entry, 401) for entry in tailnet]:
+                status, _ = request(url.removesuffix("/v1") + "/mcp", body={}, timeout=5)
+                report(status == expected, f"{label} /mcp answers {status or 'unreachable'} without key "
+                       f"(expected {expected}: Vanta is Tailscale-only)")
 
     print(f"\nEndpoint URLs (OpenAI-compatible, model {MODEL}):")
     for label, url in urls:
@@ -198,9 +247,18 @@ def main():
         print("Each /v1 URL routes the reasoning effort per request; replace /v1 with /direct/v1")
         print("to keep the effort the client sends. Chat archive: "
               f"{Path(gateway.get('GLM_LOG_DIR', '/data/logs')) / 'otel' / 'chat.jsonl'}")
+    if vanta and host != "127.0.0.1" and dns_name:
+        print(f"\nVantaMCPd (key: {gateway.get('VANTA_TOKEN_FILE')}):")
+        print(f"  MCP endpoint             http://{dns_name}:{PORT}/mcp   (Authorization: Bearer <key>)")
+        print(f"  Dashboard                http://{dns_name}:{PORT}/vanta/   (any user, key as password)")
+        print(f'  Vanta inventory: "monitoring": {{"trustedOrigins": ["http://{dns_name}:{PORT}"], '
+              f'"publicUrl": "http://{dns_name}:{PORT}/vanta/"}}')
     if host != "127.0.0.1":
         print("Remote URLs were tested from this host; client firewalls and routing may still differ.")
-        print("LAN traffic is plain HTTP; prefer the Tailscale URL on untrusted networks.")
+        if tailscale_only:
+            print("LAN addresses answer /health only (--tailscale-only); use a Tailscale URL.")
+        else:
+            print("LAN traffic is plain HTTP; prefer the Tailscale URL on untrusted networks.")
 
     print(f"\n{'All checks passed.' if not failures else f'{len(failures)} check(s) failed.'}")
     return 1 if failures else 0

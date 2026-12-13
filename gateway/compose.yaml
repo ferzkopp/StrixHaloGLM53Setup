@@ -1,11 +1,13 @@
 # GLM-5.3 gateway, run by glm53-gateway.service from the install directory's gateway/
 # folder with `docker compose --env-file gateway.env`. setup.sh writes gateway.env
-# (GLM_DIR, GLM_LOG_DIR, GLM_UID, GLM_GID, GLM_PUBLIC_HOST) and pulls these images.
+# (GLM_DIR, GLM_LOG_DIR, GLM_UID, GLM_GID, GLM_PUBLIC_HOST, GLM_ACCESS) and pulls these images.
+# With --with-vanta it also sets GLM_VANTA=1, VANTA_TOKEN_FILE and COMPOSE_PROFILES=vanta.
 # All containers use the host network and run as the installation owner.
 #   :8000  Traefik (public)          :8001  llama-server (glm53.service, loopback)
 #   :8899  semantic router (loopback) :8898  router management API (loopback)
 #   :9190  router Prometheus metrics  :8090  chat archive (loopback)
 #   :8091  request normalizer (loopback)
+#   :8093  Vanta forwardAuth (loopback, profile vanta; VantaMCPd itself: 8092 MCP, 7420 dashboard)
 #   :4317/4318/4320  OpenTelemetry Collector (loopback)
 name: glm53-gateway
 
@@ -45,6 +47,19 @@ services:
     depends_on: [semantic-router]
     restart: unless-stopped
 
+  vanta-auth:
+    image: python:3.14-alpine@sha256:3b0500378d9f0ed11b79634d633a65757fca197f927cbdbe06999ca3dadd7880
+    profiles: [vanta]
+    network_mode: host
+    user: "${GLM_UID}:${GLM_GID}"
+    read_only: true
+    command: ["python3", "-u", "/app/vanta-auth.py"]
+    volumes:
+      - ./vanta-auth.py:/app/vanta-auth.py:ro
+      - ${VANTA_TOKEN_FILE:-/dev/null}:/run/secrets/vanta-token:ro
+    mem_limit: 64m
+    restart: unless-stopped
+
   semantic-router:
     image: ghcr.io/vllm-project/semantic-router/vllm-sr:v0.5.0@sha256:ec2ff450838e5caefbf97e1834319e12e740765f99296cda70a1f17b7fd07c28
     network_mode: host
@@ -76,6 +91,8 @@ services:
     # OpenTelemetry resource detection fails without USER for a non-root UID.
     environment:
       USER: glm53
+      GLM_ACCESS: ${GLM_ACCESS:-lan}
+      GLM_VANTA: ${GLM_VANTA:-0}
     command:
       - --global.checkNewVersion=false
       - --global.sendAnonymousUsage=false

@@ -3,8 +3,32 @@
 #   /direct/...  llama-server without routing: the client's reasoning_effort is kept
 #   everything   request normalizer -> vLLM Semantic Router (reasoning effort)
 # Chat requests and responses on both API paths are copied to the chat archive.
+# GLM_ACCESS=tailscale (setup.sh --tailscale-only) limits both API paths to Tailscale and
+# localhost clients; the file is a Go template rendered by Traefik.
+# GLM_VANTA=1 (setup.sh --with-vanta) adds VantaMCPd, always Tailscale/localhost only and
+# behind vanta-auth: /mcp -> MCP endpoint, /vanta/ -> monitoring dashboard.
 http:
   routers:
+{{- if eq (env "GLM_VANTA") "1" }}
+    vanta-mcp:
+      rule: Path(`/mcp`)
+      entryPoints: [web]
+      middlewares: [tailnet-only, vanta-auth]
+      service: vanta-mcp
+      priority: 250
+    vanta-slash:
+      rule: Path(`/vanta`)
+      entryPoints: [web]
+      middlewares: [tailnet-only, vanta-slash]
+      service: vanta-ui
+      priority: 250
+    vanta-ui:
+      rule: PathPrefix(`/vanta/`)
+      entryPoints: [web]
+      middlewares: [tailnet-only, vanta-auth, strip-vanta, drop-authorization]
+      service: vanta-ui
+      priority: 250
+{{- end }}
     health:
       rule: Path(`/health`)
       entryPoints: [web]
@@ -13,17 +37,46 @@ http:
     direct:
       rule: PathPrefix(`/direct/`)
       entryPoints: [web]
-      middlewares: [chat-archive, strip-direct]
+      middlewares: [client-access, chat-archive, strip-direct]
       service: glm-direct
       priority: 200
     routed:
       rule: PathPrefix(`/`)
       entryPoints: [web]
-      middlewares: [chat-archive]
+      middlewares: [client-access, chat-archive]
       service: request-normalizer
       priority: 1
 
   middlewares:
+    client-access:
+      ipAllowList:
+        sourceRange:
+{{- if eq (env "GLM_ACCESS") "tailscale" }}
+          - 100.64.0.0/10
+          - 127.0.0.1/32
+{{- else }}
+          - 0.0.0.0/0
+{{- end }}
+{{- if eq (env "GLM_VANTA") "1" }}
+    tailnet-only:
+      ipAllowList:
+        sourceRange: [100.64.0.0/10, 127.0.0.1/32]
+    vanta-auth:
+      forwardAuth:
+        address: http://127.0.0.1:8093/auth
+    vanta-slash:
+      redirectRegex:
+        regex: ^(https?://[^/]+)/vanta$
+        replacement: ${1}/vanta/
+    strip-vanta:
+      stripPrefix:
+        prefixes: [/vanta]
+    # The dashboard needs no credentials; keep the browser's Basic token away from it.
+    drop-authorization:
+      headers:
+        customRequestHeaders:
+          Authorization: ""
+{{- end }}
     strip-direct:
       stripPrefix:
         prefixes: [/direct]
@@ -54,3 +107,16 @@ http:
       loadBalancer:
         servers:
           - url: http://127.0.0.1:8090
+{{- if eq (env "GLM_VANTA") "1" }}
+    # Vanta accepts only loopback Host headers.
+    vanta-mcp:
+      loadBalancer:
+        passHostHeader: false
+        servers:
+          - url: http://127.0.0.1:8092
+    vanta-ui:
+      loadBalancer:
+        passHostHeader: false
+        servers:
+          - url: http://127.0.0.1:7420
+{{- end }}
