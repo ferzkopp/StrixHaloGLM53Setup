@@ -1,16 +1,21 @@
 [Unit]
 Description=GLM-5.3 gateway: Traefik, vLLM Semantic Router, OpenTelemetry chat archive
 Requires=docker.service
-Wants=network-online.target
-After=docker.service network-online.target glm53.service
+Wants=network-online.target tailscaled.service
+After=docker.service network-online.target tailscaled.service glm53.service
 
 [Service]
 Type=simple
 WorkingDirectory=@GLM_DIR@/gateway
+EnvironmentFile=@GLM_DIR@/gateway/gateway.env
+# Traefik binds the Tailscale address; wait up to 2 minutes for it after boot. If it is
+# still missing, start anyway: Docker restarts Traefik until the address appears.
+ExecStartPre=-/usr/bin/timeout 120 /bin/sh -c 'until ip -4 -o addr show dev tailscale0 2>/dev/null | grep -qF " inet $${GLM_TAILSCALE_IP}/"; do sleep 1; done'
 ExecStart=@DOCKER@ compose --env-file gateway.env -f compose.yaml up --remove-orphans --no-color --pull never
 ExecStop=@DOCKER@ compose --env-file gateway.env -f compose.yaml down
 Restart=on-failure
 RestartSec=15
+TimeoutStartSec=180
 TimeoutStopSec=90
 
 [Install]

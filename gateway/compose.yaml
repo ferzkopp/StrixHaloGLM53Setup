@@ -1,14 +1,14 @@
 # GLM-5.3 gateway, run by glm53-gateway.service from the install directory's gateway/
 # folder with `docker compose --env-file gateway.env`. setup.sh writes gateway.env
-# (GLM_DIR, GLM_LOG_DIR, GLM_UID, GLM_GID, GLM_PUBLIC_HOST, GLM_ACCESS) and pulls these images.
-# With --with-vanta it also sets GLM_VANTA=1, VANTA_TOKEN_FILE and COMPOSE_PROFILES=vanta.
-# All containers use the host network and run as the installation owner.
-#   :8000  Traefik (public)          :8001  llama-server (glm53.service, loopback)
-#   :8899  semantic router (loopback) :8898  router management API (loopback)
-#   :9190  router Prometheus metrics  :8090  chat archive (loopback)
-#   :8091  request normalizer (loopback)
-#   :8093  Vanta forwardAuth (loopback, profile vanta; VantaMCPd itself: 8092 MCP, 7420 dashboard)
-#   :4317/4318/4320  OpenTelemetry Collector (loopback)
+# (GLM_DIR, GLM_LOG_DIR, GLM_UID, GLM_GID, GLM_TAILSCALE_IP) and pulls these images.
+# With --with-vanta it also sets GLM_VANTA=1 and VANTA_TOKEN_FILE.
+# All containers use the host network and run as the installation owner. Only Traefik
+# listens beyond loopback, and only on the Tailscale address; nothing listens on the LAN.
+#   :8000  Traefik (Tailscale address and loopback)   :8001  llama-server (glm53.service)
+#   :8899  semantic router                            :8898  router management API
+#   :8090  chat archive                               :8091  request normalizer
+#   :8093  key injector (VantaMCPd itself: 8092 MCP, 7420 dashboard)
+#   :4317/4318/4320  OpenTelemetry Collector
 name: glm53-gateway
 
 services:
@@ -47,15 +47,17 @@ services:
     depends_on: [semantic-router]
     restart: unless-stopped
 
-  vanta-auth:
+  # Supplies the model key and the Vanta token to Traefik (forwardAuth); an empty
+  # VANTA_TOKEN_FILE mounts /dev/null, which disables /vanta.
+  key-injector:
     image: python:3.14-alpine@sha256:3b0500378d9f0ed11b79634d633a65757fca197f927cbdbe06999ca3dadd7880
-    profiles: [vanta]
     network_mode: host
     user: "${GLM_UID}:${GLM_GID}"
     read_only: true
-    command: ["python3", "-u", "/app/vanta-auth.py"]
+    command: ["python3", "-u", "/app/key-injector.py"]
     volumes:
-      - ./vanta-auth.py:/app/vanta-auth.py:ro
+      - ./key-injector.py:/app/key-injector.py:ro
+      - ${GLM_DIR}/api-key:/run/secrets/api-key:ro
       - ${VANTA_TOKEN_FILE:-/dev/null}:/run/secrets/vanta-token:ro
     mem_limit: 64m
     restart: unless-stopped
@@ -65,8 +67,10 @@ services:
     network_mode: host
     user: "${GLM_UID}:${GLM_GID}"
     read_only: true
-    # The image entrypoint adds --config=/app/config/config.yaml.
-    command: ["-gateway=standalone"]
+    # The image entrypoint adds --config=/app/config/config.yaml. The Prometheus metrics
+    # server can only bind all interfaces, so it is off (-metrics-port=0); traces still go
+    # to the collector.
+    command: ["-gateway=standalone", "-metrics-port=0"]
     environment:
       HOME: /tmp
       HF_HOME: /app/models/hf
@@ -91,15 +95,18 @@ services:
     # OpenTelemetry resource detection fails without USER for a non-root UID.
     environment:
       USER: glm53
-      GLM_ACCESS: ${GLM_ACCESS:-lan}
       GLM_VANTA: ${GLM_VANTA:-0}
     command:
       - --global.checkNewVersion=false
       - --global.sendAnonymousUsage=false
       - --log.level=INFO
-      - --entryPoints.web.address=${GLM_PUBLIC_HOST}:8000
-      - --entryPoints.web.transport.respondingTimeouts.readTimeout=600s
-      - --entryPoints.web.transport.respondingTimeouts.idleTimeout=600s
+      # Traefik exits if the Tailscale address is missing; Docker restarts it.
+      - --entryPoints.tailnet.address=${GLM_TAILSCALE_IP:?run setup.sh}:8000
+      - --entryPoints.tailnet.transport.respondingTimeouts.readTimeout=600s
+      - --entryPoints.tailnet.transport.respondingTimeouts.idleTimeout=600s
+      - --entryPoints.local.address=127.0.0.1:8000
+      - --entryPoints.local.transport.respondingTimeouts.readTimeout=600s
+      - --entryPoints.local.transport.respondingTimeouts.idleTimeout=600s
       - --providers.file.filename=/etc/traefik/dynamic.yaml
       - --providers.file.watch=true
       - --experimental.otlpLogs=true
@@ -111,5 +118,5 @@ services:
       - ./traefik-dynamic.yaml:/etc/traefik/dynamic.yaml:ro
     # Tap records hold up to 48 MiB of body per exchange in memory.
     mem_limit: 1g
-    depends_on: [chat-archiver, request-normalizer, otel-collector]
+    depends_on: [chat-archiver, request-normalizer, key-injector, otel-collector]
     restart: unless-stopped

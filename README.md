@@ -2,14 +2,22 @@
 
 A reproducible setup serving **GLM-5.3-Flash** (2-bit `UD-IQ2_XXS`, 256K context,
 MTP speculative decoding) on an **AMD Strix Halo with 128 GB unified memory**.
-It provides an authenticated OpenAI-compatible API over LAN or Tailscale.
+It serves an OpenAI-compatible API, and optionally
+[VantaMCPd](https://github.com/ferzkopp/VantaMCPd) cluster tools over MCP, to the
+devices on your **Tailscale** tailnet.
 
 - **One script installs everything** (`setup.sh`): the pinned llama.cpp ROCm runtime,
-  the checksummed model, GTT kernel settings, an API key and systemd services that
-  start at boot.
-- **Gateway** (optional, enabled by default): Traefik, a
+  the checksummed model, GTT kernel settings, the gateway, a model key and systemd
+  services that start at boot.
+- **Tailscale is the security boundary** (required): the gateway listens only on the
+  host's Tailscale address and on loopback. Every tailnet device can use the model
+  and MCP without a key; the LAN cannot connect (SSH is unchanged). See
+  [Security model](#security-model).
+- **Gateway**: Traefik, a key injector that adds the backend keys, a
   [vLLM Semantic Router](https://vllm-sr.ai/) CPU classifier that selects reasoning
   effort, and a size-bounded OpenTelemetry archive of chat requests and responses.
+- **VantaMCPd** (optional, `--with-vanta`): integrated through its HTTP mode at `/mcp`,
+  with its dashboard at `/vanta/` (see [VantaMCPd](#vantamcpd-cluster-tools-over-mcp-optional)).
 - **Clients**: any OpenAI-compatible client, including GitHub Copilot in VS Code
   (see [GitHub Copilot in VS Code](#github-copilot-in-vs-code)).
 - **Measured**: decode about 20–28 tokens/s, and a quality benchmark suite with results
@@ -18,20 +26,28 @@ It provides an authenticated OpenAI-compatible API over LAN or Tailscale.
 ```mermaid
 %%{init: {"flowchart": {"curve": "linear", "nodeSpacing": 30, "rankSpacing": 35}}}%%
 flowchart TB
-    clients["Clients (LAN / Tailscale)<br/>VS Code Copilot<br/>OpenAI-compatible apps"]
-    traefik["Traefik :8000<br/>Public API"]
+    clients["Tailnet clients (100.64.0.0/10)<br/>VS Code Copilot, MCP clients<br/>OpenAI-compatible apps"]
+    lan["LAN clients"]
+    traefik["Traefik :8000<br/>Tailscale IP + 127.0.0.1 only<br/>Tailnet/localhost allowlist"]
+    injector["Key injector :8093<br/>Model key, Vanta token"]
     normalizer["Request normalizer :8091<br/>Copilot compatibility"]
-    router["vLLM Semantic Router<br/>:8899 - Vela 2.0 0.3B (CPU)"]
+    router["vLLM Semantic Router :8899<br/>Vela 2.0 0.3B (CPU)<br/>Checks the model key"]
+    llama["llama-server :8001<br/>GLM-5.3-Flash UD-IQ2_XXS<br/>ROCm iGPU - 256K - MTP<br/>Checks the model key"]
+    vanta["VantaMCPd (optional)<br/>:8092 MCP, :7420 dashboard<br/>Checks the Vanta token"]
+    nodes["Managed LAN nodes"]
     archiver["Chat archiver :8090"]
     otel["OpenTelemetry<br/>Collector"]
-    llama["llama-server :8001<br/>GLM-5.3-Flash UD-IQ2_XXS<br/>ROCm iGPU - 256K - MTP"]
     logs[("/data/logs/otel<br/>Rotating JSONL files")]
 
-    clients -->|"/v1 or /direct/v1"| traefik
-    traefik -->|"/v1"| normalizer
+    clients -->|"Tailscale, no client keys<br/>/v1, /direct/v1, /mcp, /vanta/"| traefik
+    traefik -->|"/v1 + model key"| normalizer
     normalizer -->|"Adapt extensions and preserve context"| router
     router -->|"reasoning_effort: low / high"| llama
-    traefik -->|"/direct/v1, /health"| llama
+    traefik -->|"/direct/v1 + model key, /health"| llama
+    traefik -->|"/mcp + Vanta token, /vanta/"| vanta
+    traefik -. "forwardAuth: key for the route" .-> injector
+    vanta -->|"SSH"| nodes
+    lan -. "Refused: no LAN listener" .-x traefik
     traefik -. "Request + response tap" .-> archiver
     archiver -. "GenAI events" .-> otel
     traefik -. "OTLP telemetry" .-> otel
@@ -39,27 +55,36 @@ flowchart TB
     otel -. "Write to disk" .-> logs
 
     classDef client fill:#f1f5f9,stroke:#64748b,color:#0f172a
+    classDef blocked fill:#fee2e2,stroke:#dc2626,color:#7f1d1d
     classDef api fill:#dbeafe,stroke:#2563eb,color:#1e3a8a
+    classDef key fill:#ffedd5,stroke:#ea580c,color:#7c2d12
     classDef inference fill:#ede9fe,stroke:#7c3aed,color:#4c1d95
+    classDef mcp fill:#fef9c3,stroke:#ca8a04,color:#713f12
     classDef telemetry fill:#dcfce7,stroke:#16a34a,color:#14532d
     class clients client
+    class lan blocked
     class traefik,normalizer,router api
+    class injector key
     class llama inference
+    class vanta,nodes mcp
     class archiver,otel,logs telemetry
-    linkStyle 0,1,2,3,4 stroke:#2563eb,stroke-width:2px
-    linkStyle 5,6,7,8,9 stroke:#16a34a,stroke-width:1.5px
+    linkStyle 0,1,2,3,4,5 stroke:#2563eb,stroke-width:2px
+    linkStyle 6 stroke:#ea580c,stroke-width:1.5px
+    linkStyle 7 stroke:#ca8a04,stroke-width:1.5px
+    linkStyle 8 stroke:#dc2626,stroke-width:1.5px
+    linkStyle 9,10,11,12,13 stroke:#16a34a,stroke-width:1.5px
 ```
 
-**Solid blue arrows** show API traffic; **dashed green arrows** show chat capture
-and telemetry (traces, access logs and metrics). All server components run on the
-Strix Halo: Traefik, the normalizer, router, archiver and collector in Docker
-(`glm53-gateway`), and llama-server as `glm53.service`. API requests require a key;
-`/health` does not. The API is public on port 8000; internal API and OTLP listeners
-bind to loopback. The router's unauthenticated metrics port is noted under
-[Gateway](#gateway-semantic-routing-and-chat-archive).
-
-With `--no-gateway`, llama-server listens on port 8000 directly and the Docker part is
-not installed.
+**Solid blue arrows** show API and MCP traffic, the **orange arrow** the key lookup,
+and **dashed green arrows** chat capture and telemetry (traces, access logs and
+metrics). Traefik listens only on the Tailscale address and `127.0.0.1`; every other
+listener binds loopback, so LAN connections are refused (**red**). Clients send no
+keys: for each API request, Traefik asks the key injector for the route's key and
+adds it, and the router, llama-server and VantaMCPd still check it, so the backends
+answer only the gateway. All server components run on the Strix Halo: Traefik, the
+key injector, normalizer, router, archiver and collector in Docker (`glm53-gateway`),
+llama-server as `glm53.service`, and VantaMCPd as its own service, which reaches the
+nodes it manages over SSH.
 
 ## Installation
 
@@ -84,19 +109,24 @@ need additional space in the clone.
 - **Memory pages:** a **4 KiB page size** is required by the supplied GTT settings.
 - **Python:** Python **3.11 or newer** is required; setup installs the distribution's
   `python3` package and checks its version.
+- **Tailscale:** install [Tailscale](https://tailscale.com/download/linux), run
+  `sudo -A tailscale up`, and keep `tailscaled` enabled at boot. `tailscale0` must have
+  a `100.x` address. The API is served only there and on localhost. Setup does not
+  install or configure Tailscale.
 
-Check the installed OS and kernel before starting:
+Check the installed OS, kernel and Tailscale before starting:
 
 ```bash
 cat /etc/os-release
 uname -r
 getconf PAGESIZE  # expected: 4096
 ls -l /dev/kfd
+tailscale ip -4   # expected: this host's 100.x address
 ```
 
 `setup.sh` checks the host but does **not** install or upgrade the kernel, GPU
-firmware or bootloader. Prepare those first and reboot if required. The downloaded
-runtime includes ROCm libraries; no separate ROCm SDK is required.
+firmware, bootloader or Tailscale. Prepare those first and reboot if required. The
+downloaded runtime includes ROCm libraries; no separate ROCm SDK is required.
 
 ### Pinned runtime and model
 
@@ -137,33 +167,30 @@ sudo -v
 
 Options:
 
-- `--local-only`: bind the API to loopback.
-- `--tailscale-only` (gateway only): accept API requests only from Tailscale
-  (`100.64.0.0/10`) and localhost; see [Network access](#network-access). Setup
-  checks for a connected `tailscale0` interface.
-- `--with-vanta [--vanta-token FILE]` (gateway only, off by default): route `/mcp` and
-  `/vanta/` to a [VantaMCPd](https://github.com/ferzkopp/VantaMCPd) HTTP daemon already
-  running on this host; see [VantaMCPd](#vantamcpd-cluster-tools-over-mcp-optional).
-- `--no-gateway`: serve directly on port 8000, without Docker, routing or archive.
+- `--with-vanta [--vanta-token FILE]` (off by default): route `/mcp` and `/vanta/` to a
+  [VantaMCPd](https://github.com/ferzkopp/VantaMCPd) HTTP daemon already running on
+  this host; see [VantaMCPd](#vantamcpd-cluster-tools-over-mcp-optional).
 - `--log-dir DIR`: log directory (default: `/data/logs` if `/data` exists,
   otherwise `logs/` in the install directory).
 
+The former `--local-only`, `--tailscale-only` and `--no-gateway` options were removed:
+the gateway always serves the Tailscale address and localhost only.
+
 `setup.sh` performs these steps, in order:
 
-1. Installs `ca-certificates`, `curl`, `git`, `python3` and `tar` through apt, and for the
-   gateway `docker.io` and `docker-compose-v2` unless Docker with the compose plugin is
-   already installed.
+1. Checks that Tailscale is connected and records this host's Tailscale address. Installs
+   `ca-certificates`, `curl`, `git`, `python3` and `tar` through apt, and `docker.io` and
+   `docker-compose-v2` unless Docker with the compose plugin is already installed.
 2. Copies the serving files (`check-ready.py`, `check-endpoint.py`, `download-model.py`,
    `install-services.sh`, the unit templates, `server.env` and the `gateway/` files) into
    the install directory. It records that directory in the clone's `install-dir` file,
    which the benchmark scripts read.
 3. Downloads the pinned runtime, verifies its SHA256 and extracts it to `runtime/`.
-4. Generates a fresh API key (`api-key`, mode 0600).
-5. Sets the listen addresses. With the gateway, llama-server listens on `127.0.0.1:8001`
-   and Traefik on port 8000 of all interfaces (`127.0.0.1` with `--local-only`); without
-   it, llama-server listens on port 8000 itself. If ufw is active, it allows port 8000
-   from the private LAN ranges and on `tailscale0` (see [Network access](#network-access));
-   with `--tailscale-only`, only on `tailscale0`.
+4. Generates a fresh model key (`api-key`, mode 0600). Only the gateway uses it.
+5. Sets the listen addresses: llama-server on `127.0.0.1:8001`, Traefik on port 8000 of
+   the Tailscale address and `127.0.0.1`. If ufw is active, it allows port 8000 on
+   `tailscale0` and removes LAN rules from earlier versions (see
+   [Security model](#security-model)).
 6. Writes `gateway/gateway.env` and pulls the pinned gateway images (see
    [Gateway](#gateway-semantic-routing-and-chat-archive)).
 7. Installs the GTT drop-in and runs `update-grub`.
@@ -179,7 +206,7 @@ with the same directory to resume. **Do not reboot until setup completes.**
 so downloads cannot block startup.
 
 `setup.sh` can be rerun with the same directory. It refreshes the scripts and units,
-preserves an existing nonempty API key, a locally edited `server.env` (except
+preserves an existing nonempty model key, a locally edited `server.env` (except
 `GLM_HOST` and `GLM_PORT`) and a locally edited router configuration, and verifies a
 cached runtime archive. It skips verified model revisions and refuses to
 overwrite a conflicting GTT drop-in.
@@ -191,7 +218,7 @@ The GTT drop-in sets a **120 GiB ceiling**, not a reservation. It assumes 4 KiB
 pages and requires a reboot. The inference service has a 116 GiB cgroup cap,
 no swap, and the `render` and `video` supplementary groups. Setup makes no sudoers
 changes. Network changes are limited to listen addresses and, if ufw is already
-active, the port 8000 rules above.
+active, the port 8000 rules above; SSH and the Tailscale configuration are not touched.
 
 ### Verify after reboot
 
@@ -200,25 +227,30 @@ python3 /data/glm53/check-endpoint.py   # use your install directory
 ```
 
 `check-endpoint.py` verifies the services and waits up to 300 seconds (adjust with
-`--wait`) for model loading, including the router's first-start download. It checks
-authentication, the model list and a short chat answer; with the gateway, it also
-checks loss-preserving follow-up compatibility (reasoning metadata and an unknown
-client field, including the adaptation response header), the routing decision and archived exchange using the
-same completion. It tests `/health` on every
-LAN and Tailscale address and prints the endpoint URLs. With `--tailscale-only`, it
-also checks that LAN addresses reject API requests (403) while Tailscale addresses
-pass, and lists only the Tailscale URLs:
+`--wait`) for model loading, including the router's first-start download. It sends a
+short chat request without a client key and checks the answer, loss-preserving
+follow-up compatibility (reasoning metadata and an unknown client field, including the
+adaptation response header), the routing decision and the archived exchange. It also
+checks the [security model](#security-model):
+
+- A wrong client key is replaced by the gateway, and llama-server itself still rejects
+  requests without the model key.
+- The model, gateway and Vanta ports listen only on loopback, except Traefik on the
+  Tailscale address, which must still be this host's.
+- Each Tailscale URL serves `/v1/models` without a key, and every LAN address refuses
+  connections to port 8000.
+
+It prints the endpoint URLs:
 
 ```text
-Endpoint URLs (OpenAI-compatible, model glm-5.3-flash):
+Endpoint URLs (OpenAI-compatible, model glm-5.3-flash; no API key needed):
   localhost                http://127.0.0.1:8000/v1
-  LAN (eth0)               http://192.168.1.20:8000/v1
   Tailscale (MagicDNS)     http://<host>.<tailnet>.ts.net:8000/v1
   Tailscale                http://100.x.y.z:8000/v1
 ```
 
-It exits nonzero if any check fails. Remote URLs are tested from the server
-itself, so client-side firewalls or routing can still differ.
+It exits nonzero if any check fails. Tailnet URLs are tested from the server
+itself; Tailscale ACLs decide which devices reach them.
 
 Measured model load time was about 75 seconds. `check-ready.py` blocks startup if
 GTT is below 110 GiB, available RAM is below 108 GiB, or verified model files are
@@ -292,12 +324,12 @@ read-only root filesystems and memory limits, and use pinned image digests:
 
 | Container | Image | Role | Memory (measured) |
 |---|---|---|---|
-| traefik | `traefik:v3.8.2` | Entry point on port 8000; the `tap` middleware copies chat requests and responses to the archive | ~25 MiB |
+| traefik | `traefik:v3.8.2` | Entry point on port 8000 of the Tailscale address and loopback; admits only tailnet and localhost clients; the `tap` middleware copies chat requests and responses to the archive | ~25 MiB |
+| key-injector | `python:3.14-alpine` | Loopback port 8093; `gateway/key-injector.py` supplies the model key and the Vanta token to Traefik's `forwardAuth` | 64 MiB limit |
 | request-normalizer | `python:3.14-alpine` | Loopback port 8091; loss-preserving chat compatibility adapter with bounded schema-error retries and unbuffered successful responses | 256 MiB limit |
-| semantic-router | `vllm-sr:v0.5.0` | Checks the API key and picks GLM's `reasoning_effort` per request | ~2.2–3.5 GiB |
+| semantic-router | `vllm-sr:v0.5.0` | Checks the model key and picks GLM's `reasoning_effort` per request | ~2.2–3.5 GiB |
 | chat-archiver | `python:3.14-alpine` | `gateway/chat-archiver.py`: pairs request and response, rebuilds streamed answers, drops credentials | ~20 MiB |
 | otel-collector | `opentelemetry-collector-contrib:0.167.0` | Writes size-bounded OTLP JSON files | ~50 MiB |
-| vanta-auth (`--with-vanta` only) | `python:3.14-alpine` | Loopback port 8093; `gateway/vanta-auth.py` forwardAuth check for the VantaMCPd routes | 64 MiB limit |
 
 The whole gateway uses about 2.5–4 GiB of the roughly 13 GiB left after GLM loads.
 
@@ -323,7 +355,7 @@ start. The recipe in `gateway/router/config.yaml` selects:
   responses remain streamed. See [Follow-up compatibility](#github-copilot-in-vs-code).
   Original and adapted requests are limited to 16 MiB; malformed chat JSON returns 400,
   oversized bodies 413, and encoded chat bodies 415. Other API bodies are unchanged.
-  `/direct/v1`, `/health` and `--no-gateway` bypass the normalizer. Traefik's tap
+  `/direct/v1` and `/health` bypass the normalizer. Traefik's tap
   remains ahead of normalization on both API paths; the archive uses its existing
   GenAI message representation of the original exchange and routing decision.
 - `gateway/router/config.yaml` includes commented placeholders for other model
@@ -374,153 +406,137 @@ sudo -A systemctl restart glm53-gateway
 cd /data/glm53/gateway && docker compose --env-file gateway.env ps   # your install directory
 ```
 
-The router's Prometheus metrics listen on port 9190 of all interfaces (no key); its
-management API listens on `127.0.0.1:8898`.
+The router's management API listens on `127.0.0.1:8898`. Its Prometheus metrics
+server can only bind all interfaces, so the gateway turns it off (`-metrics-port=0`);
+router traces still reach the collector.
 
 ## VantaMCPd: cluster tools over MCP (optional)
 
 [VantaMCPd](https://github.com/ferzkopp/VantaMCPd) lets an agent manage LAN nodes over
-SSH. With `--with-vanta`, the gateway publishes it next to the model, so a Tailscale
-client such as VS Code uses both from one host. Setup does not install VantaMCPd.
+SSH. With `--with-vanta`, the gateway integrates its HTTP mode next to the model, so a
+tailnet client such as VS Code uses both from one host. Setup does not install VantaMCPd.
 
 **Prerequisite:** run VantaMCPd's own Linux HTTP service on this host. The daemon must
 listen on `127.0.0.1:8092` (MCP) and `127.0.0.1:7420` (dashboard), and its token must be
 in `~/.config/vanta/http-token` (mode 0600). Enroll the nodes with Vanta's tools.
 
 ```bash
-./setup.sh --dir /data/glm53 --with-vanta   # plus your other options; --vanta-token FILE for another path
+./setup.sh --dir /data/glm53 --with-vanta   # --vanta-token FILE for another path
 sudo -A systemctl restart glm53-gateway
 python3 /data/glm53/check-endpoint.py       # checks /mcp and /vanta/ and prints the URLs
 ```
 
 | Path | Upstream | Access |
 |---|---|---|
-| `/mcp` | `127.0.0.1:8092/mcp` (Streamable HTTP) | `Authorization: Bearer <token>`, checked by `vanta-auth` and again by Vanta |
-| `/vanta/` | `127.0.0.1:7420/`, prefix removed | Browser Basic authentication: any user name, the token as password |
+| `/mcp` | `127.0.0.1:8092/mcp` (Streamable HTTP) | Tailnet and localhost clients, no client token; the gateway adds `Authorization: Bearer <token>`, which Vanta checks |
+| `/vanta/` | `127.0.0.1:7420/`, prefix removed | Tailnet and localhost clients, no login |
 
-- Both paths accept only Tailscale (`100.64.0.0/10`) and localhost clients, whatever the
-  model API's access mode. Other sources get 403 before authentication.
-- `/vanta` redirects to `/vanta/`. Traefik sends `Host: 127.0.0.1`, which Vanta requires,
-  and removes the Basic credentials before they reach the dashboard.
+- The token stays on the host: the key injector mounts the token file read-only and
+  adds it to `/mcp` requests, replacing any `Authorization` header a client sends.
+  VantaMCPd still checks it, so only the gateway can use `127.0.0.1:8092`.
+- Like the model, both paths accept only Tailscale (`100.64.0.0/10`) and localhost
+  clients, and Traefik listens only on the Tailscale address and loopback.
+- `/vanta` redirects to `/vanta/`. Traefik sends `Host: 127.0.0.1`, which Vanta requires.
 - Vanta requests are not chat-archived. Vanta keeps its own audit log, and Traefik's
   access log covers both paths.
-- The token gives root access to every enrolled node. Never commit it.
-  `vanta-auth` mounts the token file read-only.
+- Every tailnet device gets root-level access to every enrolled node through Vanta's
+  tools. Restrict who can reach port 8000 with Tailscale ACLs if the tailnet is shared.
+  Never commit the token.
 - Add the printed values to Vanta's inventory and restart `vantamcpd`:
   `"monitoring": {"trustedOrigins": ["http://<host>.<tailnet>.ts.net:8000"],
   "publicUrl": "http://<host>.<tailnet>.ts.net:8000/vanta/"}`. Then Vanta's
   `cluster_monitor` tool links to the gateway dashboard.
 
-VS Code (`.vscode/mcp.json` or the user MCP configuration):
-
-```json
-{
-  "inputs": [{ "type": "promptString", "id": "vanta-key", "description": "VantaMCPd token", "password": true }],
-  "servers": {
-    "vanta": {
-      "type": "http",
-      "url": "http://<host>.<tailnet>.ts.net:8000/mcp",
-      "headers": { "Authorization": "Bearer ${input:vanta-key}" }
-    }
-  }
-}
-```
-
-Keep tool approval on for Vanta tools. Their results (command output, file contents and
-host names) enter the model context and the chat archive. Rerunning setup without
-`--with-vanta` removes the routes. Stop VantaMCPd separately.
-
-- `${input:...}` prompts work in local VS Code chat sessions. Copilot CLI and background
-  sessions cannot resolve them; there, put the literal key in the header.
-- Use the **user** MCP configuration (**MCP: Open User Configuration**) for a literal
-  key, not a project's `.vscode/mcp.json`.
-
-Working configuration with a literal key, used for every session type. It is shown here
-in a `.vscode/mcp.json`; the user MCP configuration takes the same entry.
+VS Code (`.vscode/mcp.json` or the user MCP configuration), for every session type,
+including Copilot CLI and background sessions:
 
 ```json
 {
   "servers": {
     "vanta-http": {
       "type": "http",
-      "url": "http://<tailscale-ip>:8000/mcp",
-      "headers": {
-        "Authorization": "Bearer <vanta-token>"
-      }
+      "url": "http://<host>.<tailnet>.ts.net:8000/mcp"
     }
   }
 }
 ```
 
-- Replace `<tailscale-ip>` with the Tailscale address or MagicDNS name printed by
-  `check-endpoint.py`.
-- Replace `<vanta-token>` with the content of `~/.config/vanta/http-token`.
-- In a project folder, add `.vscode/mcp.json` to `.gitignore` before saving the key.
-- A wrong or empty key returns 401. VS Code then attempts an OAuth sign-in, which fails
-  with "Failed to fetch authorization server metadata". Vanta uses no OAuth; fix the key.
+- Replace the host with the MagicDNS name or Tailscale address printed by
+  `check-endpoint.py`. No header or key is needed; remove an old `Authorization`
+  header (the gateway would replace it anyway).
+- Keep tool approval on for Vanta tools. Their results (command output, file contents
+  and host names) enter the model context and the chat archive.
+- Rerunning setup without `--with-vanta` removes the routes. Stop VantaMCPd separately.
 
 Rotate the token (for example after it was exposed) on the Strix Halo:
 
 ```bash
 (umask 077; openssl rand -hex 32 > ~/.config/vanta/http-token.new) && mv ~/.config/vanta/http-token.new ~/.config/vanta/http-token
 sudo -A systemctl restart vantamcpd glm53-gateway
-cat ~/.config/vanta/http-token   # prints the new key; run it only in a private terminal
 ```
 
 - The new file is created with mode 0600 and replaces the old one atomically.
-- Both services read the token only at startup: `vantamcpd` checks MCP requests, and
-  `vanta-auth` checks the gateway routes. Restarting the gateway also recreates
-  `vanta-auth`'s mount of the replaced file.
-- Enter the printed key in each MCP client, restart `vanta-http` there, and log in to
-  the dashboard again.
+- `vantamcpd` and the key injector read the token only at startup; restarting the
+  gateway also recreates the injector's mount of the replaced file.
+- Clients need no change, because they never hold the token.
 
 ## API
 
 | | |
 |---|---|
-| Endpoint | `http://<host>:8000/v1`, where `<host>` is `127.0.0.1`, a LAN address or the Tailscale name/address (`check-endpoint.py` lists them). With the gateway, `/v1` is routed and `/direct/v1` is not. |
+| Endpoint | `http://<host>:8000/v1`, where `<host>` is the Tailscale MagicDNS name or `100.x` address, or `127.0.0.1` on the server (`check-endpoint.py` lists them). `/v1` is routed and `/direct/v1` is not. |
 | Model ID | `glm-5.3-flash` (the routed `/v1/models` lists `vllm-sr/auto`; both names work) |
-| Key file | `api-key` in the install directory (mode 0600; never commit or share it) |
-| Auth header | `Authorization: Bearer <key>` |
+| Authentication | None from clients: being on the tailnet (or on the server) is the access check. Clients that insist on a key can send any value; the gateway replaces it. |
+| Model key | `api-key` in the install directory (mode 0600), used only by the gateway, the router and llama-server; never commit or share it |
 
-- `/health` answers without a key; all other endpoints return 401 without a valid key.
 - `reasoning_effort` accepts `low`, `high` or `max`, top level or in
   `chat_template_kwargs`. Other values (including `medium`) become `max`; omitted
   values default to `low` (`glm53.service`). The router overrides this on `/v1`.
 - For plain chat clients, pass `clear_thinking=true` so earlier reasoning isn't kept in the context.
 
-### Network access
+### Security model
 
-- The API defaults to **all IPv4 interfaces** on port 8000 (without the gateway,
-  `GLM_HOST=0.0.0.0` in `server.env`). Use a LAN address or, on a tailnet,
-  `http://<host>.<tailnet>.ts.net:8000/v1` or the `100.x` address. Setup does not
-  change Tailscale configuration.
-- LAN traffic is **plain HTTP**: observers can read the API key and prompts.
-  On untrusted networks, use WireGuard-encrypted Tailscale or an SSH tunnel.
-- If ufw is active, setup allows TCP 8000 from `10.0.0.0/8`, `172.16.0.0/12` and
-  `192.168.0.0/16`, and on `tailscale0`, with rules tagged `glm53`. Inactive ufw
-  is left unchanged. Setup warns about public IPv4 addresses without active ufw.
-- **Tailscale only:** rerun `./setup.sh --dir <install directory> --tailscale-only`
-  and restart `glm53-gateway`.
-  - Traefik answers API requests (`/v1`, `/direct/v1`) from other sources with 403
-    before authentication or archiving. It accepts only `100.64.0.0/10` and `127.0.0.1`.
-    `/health` stays open.
-  - If ufw is active, setup removes the LAN-range port 8000 rules and keeps only the
-    `tailscale0` rule.
-  - The mode is `GLM_ACCESS=tailscale` in `gateway/gateway.env`. Rerunning setup
-    without the option restores LAN access, as with `--local-only`.
-  - Clients that reach the host's LAN address through a Tailscale subnet router
-    arrive with a LAN source address and are rejected; use the host's Tailscale address.
-- For loopback only, rerun `./setup.sh --dir <install directory> --local-only`
-  and reboot (or restart `glm53` and `glm53-gateway`). For remote access, tunnel
-  with `ssh -N -L 8000:127.0.0.1:8000 <ssh-host>`.
+The **tailnet is the security boundary**: a device that can reach this host over
+Tailscale can use the model and, with `--with-vanta`, VantaMCPd. The LAN cannot.
 
-Local authenticated test that doesn't print the key (run from the install directory):
+- **Listeners.** Traefik listens on port 8000 of this host's Tailscale address
+  (`GLM_TAILSCALE_IP` in `gateway/gateway.env`) and of `127.0.0.1`. Every other
+  model, gateway and Vanta port binds loopback. LAN connections to port 8000 are
+  refused, because nothing listens there. SSH (port 22) is not changed.
+- **Allowlist.** Every route, including `/health`, admits only `100.64.0.0/10` and
+  `127.0.0.1`; other sources get 403. This also covers containers on Docker bridge
+  networks.
+- **Keys stay on the server.** For `/v1` and `/direct/v1`, Traefik's `forwardAuth` asks
+  the key injector for the model key; for `/mcp`, for the Vanta token. Traefik then
+  sets that `Authorization` header and replaces any value from the client. The
+  router, llama-server and VantaMCPd still check their keys, so their loopback ports
+  answer only requests carrying the key files' contents. The key injector rechecks the
+  client address that Traefik reports and never logs keys. The archive tap runs before
+  the injection, so archived requests never contain a key.
+- **Encryption.** Tailscale encrypts traffic between devices (WireGuard); the HTTP
+  inside the tunnel is plain.
+- **Who has access.** Every device and user on the tailnet that Tailscale ACLs allow to
+  reach this host on port 8000, and every user with a shell on the server (through
+  `127.0.0.1:8000`). On a shared tailnet, restrict port 8000 with
+  [Tailscale ACLs](https://tailscale.com/kb/1018/acls), especially with Vanta, whose
+  tools have root access to the enrolled nodes.
+- **Firewall.** If ufw is active, setup allows TCP 8000 on `tailscale0` (tagged
+  `glm53`) and removes the LAN-range rules of earlier versions. Inactive ufw is left
+  unchanged; the listen addresses alone keep the LAN out.
+- **Boot.** `glm53-gateway` starts after `tailscaled` and waits up to 2 minutes for the
+  Tailscale address. If the address is still missing, Docker restarts Traefik until it
+  can bind. If the host's Tailscale address changes (for example after re-adding the
+  node), rerun `./setup.sh --dir <install directory>` and restart `glm53-gateway`.
+- **IPv6.** Only the Tailscale IPv4 address is served. Clients resolving the MagicDNS
+  name to its IPv6 address fall back to IPv4 after a refused connection.
+- **Without Tailscale.** From a machine without Tailscale, tunnel over SSH:
+  `ssh -N -L 8000:127.0.0.1:8000 <ssh-host>`, then use `http://127.0.0.1:8000/v1`.
+
+Local test without a key (on the server):
 
 ```bash
 python3 - <<'PY'
-import json, pathlib, urllib.request
-key = pathlib.Path("api-key").read_text().strip()
+import json, urllib.request
 data = json.dumps({
     "model": "glm-5.3-flash",
     "messages": [{"role": "user", "content": "What is 17 times 23?"}],
@@ -528,8 +544,8 @@ data = json.dumps({
     "reasoning_effort": "low"
 }).encode()
 request = urllib.request.Request(
-    "http://127.0.0.1:8000/direct/v1/chat/completions", data=data,   # /v1 without the gateway
-    headers={"Authorization": "Bearer " + key, "Content-Type": "application/json"})
+    "http://127.0.0.1:8000/direct/v1/chat/completions", data=data,
+    headers={"Content-Type": "application/json"})
 with urllib.request.urlopen(request, timeout=300) as response:
     print(response.read().decode())
 PY
@@ -602,29 +618,31 @@ the updated clone (replace `/data/glm53` with your actual install directory):
 
 ```bash
 install -m 0644 gateway/request-normalizer.py gateway/compose.yaml \
-  gateway/traefik-dynamic.yaml gateway/vanta-auth.py /data/glm53/gateway/
+  gateway/traefik-dynamic.yaml gateway/key-injector.py /data/glm53/gateway/
 install -m 0755 check-endpoint.py /data/glm53/check-endpoint.py
 cd /data/glm53/gateway
 docker compose --env-file gateway.env config --quiet
-docker compose --env-file gateway.env up -d --no-deps --force-recreate request-normalizer traefik
+docker compose --env-file gateway.env up -d --remove-orphans --force-recreate \
+  request-normalizer key-injector traefik
 python3 /data/glm53/check-endpoint.py
 ```
 
 Skip the copy commands if the clone is already the install directory. Recreating
-these two containers applies the new service and bind-mounted configuration;
-do not restart `glm53`. Setup reruns also install the normalizer. For regression
-tests without Docker or inference, run
+these containers applies the new services and bind-mounted configuration;
+do not restart `glm53`. Setup reruns also install these files. Installations from
+before the [security model](#security-model) need one setup rerun instead, which
+records the Tailscale address in `gateway.env` and updates the gateway unit. For
+regression tests without Docker or inference, run
 `python3 -m unittest discover -s gateway -p 'test_*.py'`.
 
-1. Run `python3 /data/glm53/check-endpoint.py` and pick a URL from its list.
-   On untrusted networks, use the Tailscale URL rather than the plain-HTTP LAN URL.
+1. Run `python3 /data/glm53/check-endpoint.py` and pick a Tailscale URL from its list.
 2. In VS Code, press `Ctrl+Shift+P` and run **Chat: Manage Language Models**.
 3. Choose **Add Models** → **Custom Endpoint**, then **Chat Completions**.
 4. Enter:
    - **URL:** the endpoint URL with `/chat/completions` appended, for example
-     `http://<tailscale-ip>:8000/v1/chat/completions`
-   - **API key:** the content of `api-key` in the install directory. VS Code keeps it in
-     its secret storage, so the configuration refers only to `${input:...}`.
+     `http://<host>.<tailnet>.ts.net:8000/v1/chat/completions`
+   - **API key:** not needed. If VS Code asks for one, enter any placeholder such as
+     `tailnet`; the gateway replaces it with the model key.
    - **Model ID:** `glm-5.3-flash` (also accepted by the routed endpoint)
    - **Tool calling:** on, because agent mode needs it. llama-server supports tools with `--jinja`.
    - **Vision:** off; no image projector is loaded.
@@ -633,8 +651,8 @@ tests without Docker or inference, run
 5. Select **GLM-5.3 Flash** in the chat model picker. To check that requests arrive, run
    `journalctl -u glm53 -f`, or look at the newest records in `/data/logs/otel/chat.jsonl`.
 
-Example entry: replace placeholders, keep VS Code's generated `apiKey` reference,
-and **never paste the key itself**:
+Example entry: replace the placeholders. VS Code may keep a generated `apiKey`
+reference to a placeholder value; the real model key never leaves the server:
 
 ```json
 {
@@ -646,7 +664,7 @@ and **never paste the key itself**:
     {
       "id": "glm-5.3-flash",
       "name": "GLM-5.3 Flash",
-      "url": "http://<tailscale-ip>:8000/v1/chat/completions",
+      "url": "http://<host>.<tailnet>.ts.net:8000/v1/chat/completions",
       "toolCalling": true,
       "vision": false,
       "maxInputTokens": 196608,
@@ -674,8 +692,8 @@ and **never paste the key itself**:
 Edit `server.env` in the install directory, then run `sudo -A systemctl restart glm53`.
 Rerunning setup keeps your edits, except that it sets `GLM_HOST` and `GLM_PORT`.
 
-- `GLM_HOST` and `GLM_PORT` are llama-server's listen address: `127.0.0.1:8001` behind
-  the gateway; without it, `0.0.0.0:8000` for LAN and Tailscale or `127.0.0.1:8000` for local only.
+- `GLM_HOST` and `GLM_PORT` are llama-server's listen address, `127.0.0.1:8001` behind
+  the gateway.
 - `GLM_SPEC_TYPE=none` disables MTP. It saves about 4.2 GiB, but decode is about 27% slower.
 - `GLM_DRAFT_MAX=3` was the measured optimum; n=2 is slightly better at depth.
 - `GLM_CTX=524288` was validated without MTP (GTT 102.5 GiB), but not with MTP.
@@ -839,7 +857,7 @@ and private content out of git:
 |---|---|
 | `runtime/` (about 706 MB) and `downloads/` | `./setup.sh` downloads the pinned archive into the install directory, checks SHA256, and extracts it. |
 | `models/` (95 GB) | `./setup.sh` (or `python3 download-model.py` in the install directory): pinned revision, checks size and SHA256 per shard. |
-| `api-key` | `./setup.sh` generates a fresh key with mode 0600 in the install directory. |
+| `api-key` | `./setup.sh` generates a fresh model key with mode 0600 in the install directory; only the gateway and backends use it. |
 | `install-dir` | `./setup.sh` records the install directory in the clone for the benchmark scripts. |
 | `gateway/gateway.env`, `gateway/router/`, `gateway/state/` (router model cache, about 1.2 GB) | `./setup.sh` writes the env file and router configuration; the router downloads its model on first start. |
 | `logs/` and the log directory | Written by the gateway at runtime; contains full prompts and answers. |
@@ -884,9 +902,8 @@ sudo -A update-grub
 sudo -A ufw status numbered   # delete the rules commented "glm53" with: sudo -A ufw delete <n>
 ```
 
-Downloads, the chat archive, API key and installed packages remain.
-To keep GLM but drop the gateway, rerun `./setup.sh --dir <install directory> --no-gateway`
-and reboot.
+Downloads, the chat archive, model key and installed packages remain. Tailscale and
+VantaMCPd are not touched.
 
 ## References
 

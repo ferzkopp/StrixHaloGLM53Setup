@@ -3,17 +3,16 @@
 # API key, GTT boot settings, pinned model download, and systemd units (glm53 enabled
 # at boot). Only the serving files are copied there; the clone records the location in
 # its install-dir file for the benchmark scripts. Nothing is started before the reboot.
-# By default a Docker gateway (glm53-gateway) serves port 8000: Traefik, the vLLM
-# Semantic Router (reasoning effort per request) and an OpenTelemetry chat archive in
-# the log directory; llama-server then listens on 127.0.0.1:8001. --no-gateway serves
-# llama-server directly on port 8000 instead.
-# The API listens on all interfaces (LAN and Tailscale, API key required) unless
-# --local-only is given; --tailscale-only (gateway only) rejects API requests from
-# anything but Tailscale and localhost. An active ufw firewall gets matching port 8000 rules.
-# --with-vanta (gateway only) routes /mcp and /vanta/ to a VantaMCPd HTTP daemon that is
-# already running on this host (Tailscale and localhost only, its HTTP token required).
-# Usage: ./setup.sh [--dir DIR] [--local-only | --tailscale-only] [--no-gateway] [--log-dir DIR]
-#                   [--with-vanta [--vanta-token FILE]]
+# A Docker gateway (glm53-gateway) serves port 8000: Traefik, the vLLM Semantic Router
+# (reasoning effort per request), a key injector and an OpenTelemetry chat archive in the
+# log directory; llama-server listens on 127.0.0.1:8001 behind it.
+# The tailnet is the security boundary. Tailscale must be connected: Traefik listens only
+# on this host's Tailscale address and on loopback, admits only Tailscale and localhost
+# clients, and adds the backend keys itself, so clients send none. Nothing listens on the
+# LAN (SSH is not changed). An active ufw firewall allows port 8000 on tailscale0 only.
+# --with-vanta routes /mcp and /vanta/ to a VantaMCPd HTTP daemon that is already running
+# on this host; the gateway adds its HTTP token to /mcp requests.
+# Usage: ./setup.sh [--dir DIR] [--log-dir DIR] [--with-vanta [--vanta-token FILE]]
 #        ./setup.sh --check                      read-only host prerequisite check
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")" && pwd)
@@ -22,15 +21,16 @@ SHA256=d5f5032b877438015d6ece84cad99c53dc62c2921bdd5d43b4498a8e95a5bc62
 SERVING_FILES=(check-ready.py check-endpoint.py download-model.py install-services.sh
   glm53.service glm53-download.service glm53-gateway.service)
 GATEWAY_FILES=(compose.yaml traefik-dynamic.yaml otelcol.yaml chat-archiver.py request-normalizer.py
-  vanta-auth.py)
+  key-injector.py)
 MIN_FREE_GIB=110
 PORT=8000
 BACKEND_PORT=8001
+# LAN rules written by earlier versions; setup removes them.
 PRIVATE_RANGES=(10.0.0.0/8 172.16.0.0/12 192.168.0.0/16)
 if [ -d /data ]; then DEFAULT_DIR=/data/glm53; else DEFAULT_DIR=$ROOT; fi
 
 fail() { echo "Setup failed: $*" >&2; exit 1; }
-usage() { fail "Usage: $0 [--dir DIR] [--local-only | --tailscale-only] [--no-gateway] [--log-dir DIR] [--with-vanta [--vanta-token FILE]] | --check"; }
+usage() { fail "Usage: $0 [--dir DIR] [--log-dir DIR] [--with-vanta [--vanta-token FILE]] | --check"; }
 
 check_hardware() {
   [ "$(uname -m)" = x86_64 ] || fail "An x86_64 Strix Halo host is required."
@@ -61,9 +61,15 @@ check_software() {
 }
 
 check_tailscale() {
-  ip -4 -o addr show dev tailscale0 2>/dev/null | grep -q ' inet 100\.' ||
-    fail "--tailscale-only needs a connected Tailscale interface (tailscale0 with a 100.x address)."
-  echo "Tailscale interface found; the API will accept Tailscale and localhost clients only."
+  TAILSCALE_IP=$(ip -4 -o addr show dev tailscale0 2>/dev/null |
+    awk '{ sub(/\/.*/, "", $4); print $4; exit }')
+  python3 -c 'import ipaddress, sys
+sys.exit(ipaddress.ip_address(sys.argv[1]) not in ipaddress.ip_network("100.64.0.0/10"))' \
+    "${TAILSCALE_IP:-none}" 2>/dev/null ||
+    fail "Tailscale must be connected (tailscale0 with a 100.x address): install it from https://tailscale.com/download/linux and run 'sudo -A tailscale up'."
+  systemctl is-enabled --quiet tailscaled 2>/dev/null ||
+    echo "WARNING: tailscaled is not enabled at boot; the gateway needs it: sudo -A systemctl enable tailscaled" >&2
+  echo "Tailscale address: $TAILSCALE_IP; the API will listen there and on 127.0.0.1 only."
 }
 
 check_vanta() {
@@ -77,7 +83,7 @@ check_vanta() {
   if command -v curl >/dev/null && ! curl -s -o /dev/null --max-time 3 http://127.0.0.1:8092/mcp; then
     echo "WARNING: VantaMCPd is not answering on 127.0.0.1:8092; /mcp returns 502 until it runs." >&2
   fi
-  echo "VantaMCPd token: $VANTA_TOKEN; /mcp and /vanta/ will be Tailscale and localhost only."
+  echo "VantaMCPd token: $VANTA_TOKEN; the gateway adds it to /mcp requests."
 }
 
 choose_dir() {
@@ -156,22 +162,20 @@ install_files() {
     elif ! cmp -s "$ROOT/server.env" "$TARGET/server.env"; then
       echo "Keeping the existing $TARGET/server.env; it differs from $ROOT/server.env."
     fi
-    if [ "$GATEWAY" = 1 ]; then
-      mkdir -p "$TARGET/gateway"
-      for file in "${GATEWAY_FILES[@]}"; do
-        install -m 0644 "$ROOT/gateway/$file" "$TARGET/gateway/$file"
-      done
-    fi
+    mkdir -p "$TARGET/gateway"
+    for file in "${GATEWAY_FILES[@]}"; do
+      install -m 0644 "$ROOT/gateway/$file" "$TARGET/gateway/$file"
+    done
   fi
-  if [ "$GATEWAY" = 1 ]; then
-    mkdir -p "$TARGET/gateway/router" "$TARGET/gateway/state/router-models" \
-      "$TARGET/gateway/state/router-data"
-    if [ ! -e "$TARGET/gateway/router/config.yaml" ]; then
-      install -m 0644 "$ROOT/gateway/router-config.yaml" "$TARGET/gateway/router/config.yaml"
-    elif ! cmp -s "$ROOT/gateway/router-config.yaml" "$TARGET/gateway/router/config.yaml"; then
-      echo "Keeping the existing $TARGET/gateway/router/config.yaml; it differs from" \
-        "$ROOT/gateway/router-config.yaml."
-    fi
+  # Replaced by key-injector.py.
+  rm -f "$TARGET/gateway/vanta-auth.py"
+  mkdir -p "$TARGET/gateway/router" "$TARGET/gateway/state/router-models" \
+    "$TARGET/gateway/state/router-data"
+  if [ ! -e "$TARGET/gateway/router/config.yaml" ]; then
+    install -m 0644 "$ROOT/gateway/router-config.yaml" "$TARGET/gateway/router/config.yaml"
+  elif ! cmp -s "$ROOT/gateway/router-config.yaml" "$TARGET/gateway/router/config.yaml"; then
+    echo "Keeping the existing $TARGET/gateway/router/config.yaml; it differs from" \
+      "$ROOT/gateway/router-config.yaml."
   fi
   echo "$TARGET" > "$ROOT/install-dir"
 }
@@ -185,42 +189,21 @@ set_env() {
 }
 
 set_listen_host() {
-  local host=0.0.0.0
-  [ "$LAN" = 1 ] || host=127.0.0.1
-  if [ "$GATEWAY" = 1 ]; then
-    PUBLIC_HOST=$host
-    set_env GLM_HOST 127.0.0.1
-    set_env GLM_PORT "$BACKEND_PORT"
-  else
-    set_env GLM_HOST "$host"
-    set_env GLM_PORT "$PORT"
-  fi
+  set_env GLM_HOST 127.0.0.1
+  set_env GLM_PORT "$BACKEND_PORT"
 }
 
 configure_gateway() {
-  local vanta_token= profiles=
-  if [ "$GATEWAY" != 1 ]; then
-    if [ -f gateway/gateway.env ]; then
-      sudo -A systemctl disable --now glm53-gateway 2>/dev/null || true
-      rm -f gateway/gateway.env
-      echo "Gateway disabled; llama-server serves port $PORT directly after the restart."
-    fi
-    return 0
-  fi
-  if [ "$VANTA" = 1 ]; then
-    vanta_token=$VANTA_TOKEN
-    profiles=vanta
-  fi
+  local vanta_token=
+  [ "$VANTA" = 0 ] || vanta_token=$VANTA_TOKEN
   cat > gateway/gateway.env <<EOF
 GLM_DIR=$TARGET
 GLM_LOG_DIR=$LOG_DIR
 GLM_UID=$(id -u)
 GLM_GID=$(id -g)
-GLM_PUBLIC_HOST=$PUBLIC_HOST
-GLM_ACCESS=$ACCESS
+GLM_TAILSCALE_IP=$TAILSCALE_IP
 GLM_VANTA=$VANTA
 VANTA_TOKEN_FILE=$vanta_token
-COMPOSE_PROFILES=$profiles
 EOF
   echo "Pulling the pinned gateway images (Traefik, vLLM Semantic Router, OpenTelemetry Collector, Python)."
   (cd gateway && docker_cmd compose --env-file gateway.env -f compose.yaml pull --quiet)
@@ -228,43 +211,27 @@ EOF
 
 configure_firewall() {
   local range
-  [ "$LAN" = 1 ] || return 0
-  if command -v ufw >/dev/null && sudo -A ufw status | grep -q '^Status: active'; then
-    for range in "${PRIVATE_RANGES[@]}"; do
-      if [ "$ACCESS" = tailscale ]; then
-        sudo -A ufw delete allow proto tcp from "$range" to any port "$PORT" || true
-      else
-        sudo -A ufw allow proto tcp from "$range" to any port "$PORT" comment glm53
-      fi
-    done
-    sudo -A ufw allow in on tailscale0 proto tcp to any port "$PORT" comment glm53
-  elif [ "$ACCESS" = lan ] && python3 - <<'PY'
-import ipaddress, json, subprocess, sys
-links = json.loads(subprocess.run(["ip", "-4", "-j", "addr", "show"], capture_output=True,
-                                  text=True, check=True).stdout)
-sys.exit(0 if any(ipaddress.ip_address(a["local"]).is_global
-                  for link in links for a in link.get("addr_info", [])) else 1)
-PY
-  then
-    echo "WARNING: this host has a public IPv4 address and no active ufw firewall; port $PORT" \
-      "will be reachable from the internet (API key still required). Use --local-only or a firewall." >&2
+  if ! command -v ufw >/dev/null || ! sudo -A ufw status | grep -q '^Status: active'; then
+    return 0
   fi
+  for range in "${PRIVATE_RANGES[@]}"; do
+    sudo -A ufw delete allow proto tcp from "$range" to any port "$PORT" >/dev/null 2>&1 || true
+  done
+  sudo -A ufw allow in on tailscale0 proto tcp to any port "$PORT" comment glm53
 }
 
 TARGET=
-LAN=1
-ACCESS=lan
 VANTA=0
 VANTA_TOKEN=$HOME/.config/vanta/http-token
-GATEWAY=1
 LOG_DIR=
-PUBLIC_HOST=
+TAILSCALE_IP=
 while [ $# -gt 0 ]; do
   case "$1" in
     --check)
-      [ $# = 1 ] && [ -z "$TARGET" ] && [ "$LAN" = 1 ] || usage
+      [ $# = 1 ] && [ -z "$TARGET$LOG_DIR" ] && [ "$VANTA" = 0 ] || usage
       check_hardware
       check_software
+      check_tailscale
       exit 0
       ;;
     --dir)
@@ -277,8 +244,9 @@ while [ $# -gt 0 ]; do
       LOG_DIR=$2
       shift 2
       ;;
-    --local-only) LAN=0; shift ;;
-    --tailscale-only) ACCESS=tailscale; shift ;;
+    --local-only | --tailscale-only | --no-gateway)
+      fail "$1 was removed: the gateway always serves the Tailscale address and localhost only."
+      ;;
     --with-vanta) VANTA=1; shift ;;
     --vanta-token)
       [ $# -ge 2 ] && [ -n "$2" ] || usage
@@ -286,19 +254,13 @@ while [ $# -gt 0 ]; do
       VANTA_TOKEN=$2
       shift 2
       ;;
-    --no-gateway) GATEWAY=0; shift ;;
     *) usage ;;
   esac
 done
-if [ "$ACCESS" = tailscale ]; then
-  [ "$LAN" = 1 ] || fail "--tailscale-only and --local-only cannot be combined."
-  [ "$GATEWAY" = 1 ] || fail "--tailscale-only needs the gateway; remove --no-gateway."
-fi
-[ "$VANTA" = 0 ] || [ "$GATEWAY" = 1 ] || fail "--with-vanta needs the gateway; remove --no-gateway."
 
 [ "$(id -u)" != 0 ] || fail "Run setup as the normal user who will own the installation, not as root."
 check_hardware
-[ "$ACCESS" != tailscale ] || check_tailscale
+check_tailscale
 [ "$VANTA" = 0 ] || check_vanta
 choose_dir
 command -v apt-get >/dev/null || fail "Automatic dependency installation supports Ubuntu/Debian with apt-get."
@@ -306,7 +268,7 @@ command -v sudo >/dev/null || fail "sudo is required to install host prerequisit
 sudo -A apt-get update
 sudo -A apt-get install -y ca-certificates curl git python3 tar
 check_software
-[ "$GATEWAY" != 1 ] || install_docker
+install_docker
 # Keep the sudo timestamp alive during the long model download (no effect with askpass).
 while sudo -n -v 2>/dev/null; do sleep 60; done >/dev/null 2>&1 &
 SUDO_KEEPALIVE=$!
@@ -314,7 +276,7 @@ trap 'kill "$SUDO_KEEPALIVE" 2>/dev/null || true' EXIT
 
 prepare_dir
 check_space
-[ "$GATEWAY" != 1 ] || prepare_log_dir
+prepare_log_dir
 install_files
 
 cd "$TARGET"
@@ -356,33 +318,22 @@ else
 fi
 
 GLM_DIR="$TARGET" ./install-services.sh
-sudo -A systemctl enable glm53
-[ "$GATEWAY" != 1 ] || sudo -A systemctl enable glm53-gateway
+sudo -A systemctl enable glm53 glm53-gateway
 if systemctl is-active --quiet glm53; then
   STATE="glm53 is enabled at boot and currently running; the reboot applies the updated units."
 else
   STATE="glm53 is enabled at boot; nothing has been started yet."
 fi
-if [ "$ACCESS" = tailscale ]; then
-  REACH="reachable from localhost and Tailscale only (--tailscale-only; /health stays open)"
-elif [ "$LAN" = 1 ]; then
-  REACH="reachable from localhost, the LAN and Tailscale"
-else
-  REACH="reachable from localhost only (--local-only)"
-fi
-if [ "$GATEWAY" = 1 ]; then
-  SERVING="  - glm53-gateway starts Traefik on port $PORT, the vLLM Semantic Router (it downloads
-    its 1.2 GB decision model on first start) and the OpenTelemetry chat archive in
-    $LOG_DIR/otel. llama-server listens on 127.0.0.1:$BACKEND_PORT behind it.
-  - The API serves model glm-5.3-flash on port $PORT, $REACH;
-    /v1 picks the reasoning effort per request, /direct/v1 keeps the client's."
-  if [ "$VANTA" = 1 ]; then
-    SERVING+="
-  - VantaMCPd is routed at /mcp and /vanta/ (Tailscale and localhost only; key:
+SERVING="  - glm53-gateway starts Traefik on $TAILSCALE_IP:$PORT and 127.0.0.1:$PORT, the vLLM
+    Semantic Router (it downloads its 1.2 GB decision model on first start), the key
+    injector and the OpenTelemetry chat archive in $LOG_DIR/otel. llama-server listens
+    on 127.0.0.1:$BACKEND_PORT behind it. Nothing listens on the LAN.
+  - The API serves model glm-5.3-flash to Tailscale and localhost clients without a
+    client key; /v1 picks the reasoning effort per request, /direct/v1 keeps the client's."
+if [ "$VANTA" = 1 ]; then
+  SERVING+="
+  - VantaMCPd is routed at /mcp and /vanta/ (the gateway adds the token from
     $VANTA_TOKEN). Set monitoring.trustedOrigins and publicUrl in its inventory."
-  fi
-else
-  SERVING="  - The API serves model glm-5.3-flash on port $PORT, $REACH."
 fi
 
 cat <<EOF
@@ -393,7 +344,7 @@ $STATE After a reboot:
   - glm53 starts automatically, checks GTT, free RAM and model files, then loads the
     model (about 75 seconds). /health returns 503 while loading and 200 when ready.
 $SERVING
-    The key is in $TARGET/api-key; tuning settings are in $TARGET/server.env.
+    The gateway's model key is in $TARGET/api-key; tuning settings are in $TARGET/server.env.
 After the reboot, test the endpoint and list its URLs with:
   python3 $TARGET/check-endpoint.py
 Logs: journalctl -u glm53 -f; journalctl -u glm53-gateway -f
