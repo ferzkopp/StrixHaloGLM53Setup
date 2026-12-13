@@ -2,6 +2,8 @@
 # the chat archive (OTLP/HTTP 4320), and writes size-bounded JSON files to /logs
 # (GLM_LOG_DIR/otel on the host). Each file rotates at max_megabytes and keeps
 # max_backups older files, so the archive never exceeds (1 + max_backups) x max_megabytes.
+# Traefik's metrics also go to Prometheus and its access logs to Loki, for Grafana. Chat
+# records (full prompts and answers) stay in the file archive only.
 receivers:
   otlp:
     protocols:
@@ -44,6 +46,14 @@ exporters:
     rotation:
       max_megabytes: 128
       max_backups: 1
+  otlp_http/prometheus:
+    endpoint: http://127.0.0.1:9090/api/v1/otlp
+    tls:
+      insecure: true
+  otlp_http/loki:
+    endpoint: http://127.0.0.1:3100/otlp
+    tls:
+      insecure: true
 
 service:
   telemetry:
@@ -57,7 +67,7 @@ service:
     logs:
       receivers: [otlp]
       processors: [memory_limiter]
-      exporters: [file/logs]
+      exporters: [file/logs, otlp_http/loki]
     traces:
       receivers: [otlp]
       processors: [memory_limiter]
@@ -65,4 +75,4 @@ service:
     metrics:
       receivers: [otlp]
       processors: [memory_limiter]
-      exporters: [file/metrics]
+      exporters: [file/metrics, otlp_http/prometheus]

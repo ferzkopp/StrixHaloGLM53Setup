@@ -6,6 +6,7 @@
 #   /health      llama-server health
 #   /direct/...  llama-server without routing (model key): the client's reasoning_effort is kept
 #   everything   request normalizer -> vLLM Semantic Router (model key, reasoning effort)
+#   /grafana/    Grafana (monitoring; anonymous read-only, admin login to edit)
 # Chat requests and responses on both API paths are copied to the chat archive.
 # GLM_VANTA=1 (setup.sh --with-vanta) adds VantaMCPd: /mcp -> MCP endpoint (Vanta token),
 # /vanta/ -> monitoring dashboard. The file is a Go template rendered by Traefik.
@@ -31,6 +32,13 @@ http:
       service: vanta-ui
       priority: 250
 {{- end }}
+    # Grafana serves its own /grafana sub path; anonymous visitors are read-only.
+    grafana:
+      rule: Path(`/grafana`) || PathPrefix(`/grafana/`)
+      entryPoints: [tailnet, local]
+      middlewares: [tailnet-only]
+      service: grafana
+      priority: 250
     health:
       rule: Path(`/health`)
       entryPoints: [tailnet, local]
@@ -102,6 +110,10 @@ http:
       loadBalancer:
         servers:
           - url: http://127.0.0.1:8090
+    grafana:
+      loadBalancer:
+        servers:
+          - url: http://127.0.0.1:3000
 {{- if eq (env "GLM_VANTA") "1" }}
     # Vanta accepts only loopback Host headers.
     vanta-mcp:

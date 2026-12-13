@@ -5,14 +5,18 @@
 # its install-dir file for the benchmark scripts. Nothing is started before the reboot.
 # A Docker gateway (glm53-gateway) serves port 8000: Traefik, the vLLM Semantic Router
 # (reasoning effort per request), a key injector and an OpenTelemetry chat archive in the
-# log directory; llama-server listens on 127.0.0.1:8001 behind it.
+# log directory; llama-server listens on 127.0.0.1:8001 behind it. A monitoring stack
+# (Grafana at /grafana/, Prometheus, Loki, Grafana Alloy for journald and Vanta logs,
+# node_exporter and an amdgpu exporter) runs in the same project on loopback.
 # The tailnet is the security boundary. Tailscale must be connected: Traefik listens only
 # on this host's Tailscale address and on loopback, admits only Tailscale and localhost
 # clients, and adds the backend keys itself, so clients send none. Nothing listens on the
 # LAN (SSH is not changed). An active ufw firewall allows port 8000 on tailscale0 only.
 # --with-vanta routes /mcp and /vanta/ to a VantaMCPd HTTP daemon that is already running
-# on this host; the gateway adds its HTTP token to /mcp requests.
-# Usage: ./setup.sh [--dir DIR] [--log-dir DIR] [--with-vanta [--vanta-token FILE]]
+# on this host; the gateway adds its HTTP token to /mcp requests, and Grafana shows its
+# audit log (--vanta-logs DIR if not found in Vanta's configuration).
+# Usage: ./setup.sh [--dir DIR] [--log-dir DIR]
+#                   [--with-vanta [--vanta-token FILE] [--vanta-logs DIR]]
 #        ./setup.sh --check                      read-only host prerequisite check
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")" && pwd)
@@ -21,7 +25,8 @@ SHA256=d5f5032b877438015d6ece84cad99c53dc62c2921bdd5d43b4498a8e95a5bc62
 SERVING_FILES=(check-ready.py check-endpoint.py download-model.py install-services.sh
   glm53.service glm53-download.service glm53-gateway.service)
 GATEWAY_FILES=(compose.yaml traefik-dynamic.yaml otelcol.yaml chat-archiver.py request-normalizer.py
-  key-injector.py)
+  key-injector.py prometheus.yaml loki.yaml alloy.alloy gpu-exporter.py)
+STATE_DIRS=(router-models router-data prometheus loki alloy grafana no-vanta-logs)
 MIN_FREE_GIB=110
 PORT=8000
 BACKEND_PORT=8001
@@ -30,7 +35,7 @@ PRIVATE_RANGES=(10.0.0.0/8 172.16.0.0/12 192.168.0.0/16)
 if [ -d /data ]; then DEFAULT_DIR=/data/glm53; else DEFAULT_DIR=$ROOT; fi
 
 fail() { echo "Setup failed: $*" >&2; exit 1; }
-usage() { fail "Usage: $0 [--dir DIR] [--log-dir DIR] [--with-vanta [--vanta-token FILE]] | --check"; }
+usage() { fail "Usage: $0 [--dir DIR] [--log-dir DIR] [--with-vanta [--vanta-token FILE] [--vanta-logs DIR]] | --check"; }
 
 check_hardware() {
   [ "$(uname -m)" = x86_64 ] || fail "An x86_64 Strix Halo host is required."
@@ -69,7 +74,37 @@ sys.exit(ipaddress.ip_address(sys.argv[1]) not in ipaddress.ip_network("100.64.0
     fail "Tailscale must be connected (tailscale0 with a 100.x address): install it from https://tailscale.com/download/linux and run 'sudo -A tailscale up'."
   systemctl is-enabled --quiet tailscaled 2>/dev/null ||
     echo "WARNING: tailscaled is not enabled at boot; the gateway needs it: sudo -A systemctl enable tailscaled" >&2
-  echo "Tailscale address: $TAILSCALE_IP; the API will listen there and on 127.0.0.1 only."
+  TAILSCALE_NAME=$(tailscale status --json 2>/dev/null | python3 -c '
+import json, sys
+print((json.load(sys.stdin).get("Self") or {}).get("DNSName", "").rstrip("."))' 2>/dev/null || true)
+  [[ "$TAILSCALE_NAME" =~ ^[A-Za-z0-9.-]+$ ]] || TAILSCALE_NAME=$TAILSCALE_IP
+  echo "Tailscale address: $TAILSCALE_IP ($TAILSCALE_NAME); the API will listen there and on 127.0.0.1 only."
+}
+
+# VantaMCPd's audit log directory: --vanta-logs, else monitoring.logDir from the config
+# file of the running vantamcpd service, else Vanta's default ~/.vanta/logs.
+find_vanta_logs() {
+  if [ -z "$VANTA_LOGS" ]; then
+    VANTA_LOGS=$(systemctl show vantamcpd -p Environment --value 2>/dev/null | python3 -c '
+import json, os, shlex, sys
+env = dict(item.split("=", 1) for item in shlex.split(sys.stdin.read()) if "=" in item)
+log_dir = "~/.vanta/logs"
+try:
+    with open(env["VANTA_CONFIG"]) as handle:
+        log_dir = json.load(handle).get("monitoring", {}).get("logDir") or log_dir
+except (KeyError, OSError, ValueError):
+    pass
+print(log_dir)' 2>/dev/null || echo "~/.vanta/logs")
+  fi
+  VANTA_LOGS=$(realpath -m -- "${VANTA_LOGS/#\~/$HOME}")
+  [[ "$VANTA_LOGS" =~ ^/[A-Za-z0-9_./-]+$ ]] ||
+    fail "Use a Vanta log directory without spaces or special characters (got '$VANTA_LOGS')."
+  if [ -d "$VANTA_LOGS" ] && [ -r "$VANTA_LOGS" ]; then
+    echo "VantaMCPd audit logs: $VANTA_LOGS (shipped to Loki)."
+  else
+    echo "WARNING: VantaMCPd audit log directory $VANTA_LOGS is missing or unreadable; Grafana shows no Vanta logs (set it with --vanta-logs DIR)." >&2
+    VANTA_LOGS=
+  fi
 }
 
 check_vanta() {
@@ -84,6 +119,7 @@ check_vanta() {
     echo "WARNING: VantaMCPd is not answering on 127.0.0.1:8092; /mcp returns 502 until it runs." >&2
   fi
   echo "VantaMCPd token: $VANTA_TOKEN; the gateway adds it to /mcp requests."
+  find_vanta_logs
 }
 
 choose_dir() {
@@ -166,11 +202,16 @@ install_files() {
     for file in "${GATEWAY_FILES[@]}"; do
       install -m 0644 "$ROOT/gateway/$file" "$TARGET/gateway/$file"
     done
+    # Provisioned Grafana data sources and dashboards mirror the clone.
+    rm -rf "$TARGET/gateway/grafana"
+    cp -r "$ROOT/gateway/grafana" "$TARGET/gateway/grafana"
   fi
   # Replaced by key-injector.py.
   rm -f "$TARGET/gateway/vanta-auth.py"
-  mkdir -p "$TARGET/gateway/router" "$TARGET/gateway/state/router-models" \
-    "$TARGET/gateway/state/router-data"
+  mkdir -p "$TARGET/gateway/router"
+  for dir in "${STATE_DIRS[@]}"; do
+    mkdir -p "$TARGET/gateway/state/$dir"
+  done
   if [ ! -e "$TARGET/gateway/router/config.yaml" ]; then
     install -m 0644 "$ROOT/gateway/router-config.yaml" "$TARGET/gateway/router/config.yaml"
   elif ! cmp -s "$ROOT/gateway/router-config.yaml" "$TARGET/gateway/router/config.yaml"; then
@@ -194,18 +235,27 @@ set_listen_host() {
 }
 
 configure_gateway() {
-  local vanta_token=
-  [ "$VANTA" = 0 ] || vanta_token=$VANTA_TOKEN
+  local vanta_token= vanta_logs= adm_gid
+  if [ "$VANTA" = 1 ]; then
+    vanta_token=$VANTA_TOKEN
+    vanta_logs=$VANTA_LOGS
+  fi
+  # Ubuntu grants the adm group read access to the journal; Alloy runs with it.
+  adm_gid=$(getent group adm | cut -d: -f3)
   cat > gateway/gateway.env <<EOF
 GLM_DIR=$TARGET
 GLM_LOG_DIR=$LOG_DIR
 GLM_UID=$(id -u)
 GLM_GID=$(id -g)
+GLM_ADM_GID=${adm_gid:-4}
 GLM_TAILSCALE_IP=$TAILSCALE_IP
+GLM_TAILSCALE_NAME=$TAILSCALE_NAME
 GLM_VANTA=$VANTA
 VANTA_TOKEN_FILE=$vanta_token
+VANTA_LOG_DIR=$vanta_logs
 EOF
-  echo "Pulling the pinned gateway images (Traefik, vLLM Semantic Router, OpenTelemetry Collector, Python)."
+  echo "Pulling the pinned gateway images (Traefik, vLLM Semantic Router, OpenTelemetry Collector," \
+    "Python, Grafana, Prometheus, Loki, Alloy, node_exporter)."
   (cd gateway && docker_cmd compose --env-file gateway.env -f compose.yaml pull --quiet)
 }
 
@@ -223,8 +273,10 @@ configure_firewall() {
 TARGET=
 VANTA=0
 VANTA_TOKEN=$HOME/.config/vanta/http-token
+VANTA_LOGS=
 LOG_DIR=
 TAILSCALE_IP=
+TAILSCALE_NAME=
 while [ $# -gt 0 ]; do
   case "$1" in
     --check)
@@ -252,6 +304,12 @@ while [ $# -gt 0 ]; do
       [ $# -ge 2 ] && [ -n "$2" ] || usage
       VANTA=1
       VANTA_TOKEN=$2
+      shift 2
+      ;;
+    --vanta-logs)
+      [ $# -ge 2 ] && [ -n "$2" ] || usage
+      VANTA=1
+      VANTA_LOGS=$2
       shift 2
       ;;
     *) usage ;;
@@ -298,6 +356,12 @@ if [ ! -e api-key ]; then
 fi
 [ -s api-key ] || fail "api-key is empty; remove it and rerun setup."
 chmod 600 api-key
+# Grafana reads it only when it creates its database; later changes need
+# 'grafana cli admin reset-admin-password' (see README).
+if [ ! -e grafana-admin-password ]; then
+  (umask 077; python3 -c 'import secrets; print(secrets.token_urlsafe(18))' > grafana-admin-password)
+fi
+chmod 600 grafana-admin-password
 set_listen_host
 configure_firewall
 configure_gateway
@@ -329,7 +393,9 @@ SERVING="  - glm53-gateway starts Traefik on $TAILSCALE_IP:$PORT and 127.0.0.1:$
     injector and the OpenTelemetry chat archive in $LOG_DIR/otel. llama-server listens
     on 127.0.0.1:$BACKEND_PORT behind it. Nothing listens on the LAN.
   - The API serves model glm-5.3-flash to Tailscale and localhost clients without a
-    client key; /v1 picks the reasoning effort per request, /direct/v1 keeps the client's."
+    client key; /v1 picks the reasoning effort per request, /direct/v1 keeps the client's.
+  - Grafana: http://$TAILSCALE_NAME:$PORT/grafana/ (read-only without login; admin
+    password in $TARGET/grafana-admin-password)."
 if [ "$VANTA" = 1 ]; then
   SERVING+="
   - VantaMCPd is routed at /mcp and /vanta/ (the gateway adds the token from

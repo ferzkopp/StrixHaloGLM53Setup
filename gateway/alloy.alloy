@@ -1,0 +1,102 @@
+// Grafana Alloy for the GLM-5.3 gateway: ships logs to Loki (127.0.0.1:3100).
+//   journald  glm53, glm53-gateway (every gateway container's output), glm53-download,
+//             vantamcpd, tailscaled, docker and ssh units, plus kernel messages
+//             (amdgpu faults, OOM kills). Labels: service_name, unit, level, container.
+//   vanta     VantaMCPd's audit log (one JSON record per SSH command; secrets are
+//             redacted by Vanta). Labels: service_name="vanta", node, origin, kind, ok.
+// Its own HTTP server (metrics, UI) listens on 127.0.0.1:12345.
+
+logging {
+  level = "warn"
+}
+
+loki.write "local" {
+  endpoint {
+    url = "http://127.0.0.1:3100/loki/api/v1/push"
+  }
+}
+
+loki.relabel "journal" {
+  forward_to = []
+
+  rule {
+    source_labels = ["__journal__systemd_unit", "__journal__transport"]
+    separator     = ";"
+    regex         = "((glm53|glm53-gateway|glm53-download|vantamcpd|tailscaled|docker|ssh)\\.service;.*|;kernel)"
+    action        = "keep"
+  }
+  rule {
+    source_labels = ["__journal__systemd_unit"]
+    target_label  = "unit"
+  }
+  rule {
+    source_labels = ["__journal__transport"]
+    regex         = "kernel"
+    target_label  = "unit"
+    replacement   = "kernel"
+  }
+  rule {
+    source_labels = ["unit"]
+    regex         = "(.+?)(\\.service)?"
+    target_label  = "service_name"
+  }
+  rule {
+    source_labels = ["__journal_priority_keyword"]
+    target_label  = "level"
+  }
+}
+
+loki.source.journal "system" {
+  max_age        = "24h"
+  relabel_rules  = loki.relabel.journal.rules
+  forward_to     = [loki.process.journal.receiver]
+  labels         = {job = "journal"}
+}
+
+// docker compose prefixes each gateway container line with "<service>-<n> | ".
+loki.process "journal" {
+  stage.match {
+    selector = "{unit=\"glm53-gateway.service\"}"
+
+    stage.regex {
+      expression = "^(?P<container>[a-z0-9-]+?)-\\d+\\s+\\| (?P<line>.*)$"
+    }
+    stage.labels {
+      values = {container = ""}
+    }
+    stage.output {
+      source = "line"
+    }
+  }
+  forward_to = [loki.write.local.receiver]
+}
+
+local.file_match "vanta" {
+  path_targets = [{"__path__" = "/var/log/vanta/vanta-*.jsonl", "service_name" = "vanta", "job" = "vanta"}]
+  sync_period  = "30s"
+}
+
+loki.source.file "vanta" {
+  targets    = local.file_match.vanta.targets
+  forward_to = [loki.process.vanta.receiver]
+}
+
+loki.process "vanta" {
+  stage.json {
+    expressions = {ts = "", node = "", origin = "", kind = "", ok = "", tool = "", sudo = "", module = ""}
+  }
+  stage.timestamp {
+    source = "ts"
+    format = "RFC3339"
+  }
+  stage.labels {
+    values = {node = "", origin = "", kind = "", ok = ""}
+  }
+  stage.structured_metadata {
+    values = {tool = "", sudo = "", module = ""}
+  }
+  stage.label_drop {
+    values = ["filename"]
+  }
+  forward_to = [loki.write.local.receiver]
+}

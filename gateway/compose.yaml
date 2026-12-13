@@ -1,7 +1,8 @@
 # GLM-5.3 gateway, run by glm53-gateway.service from the install directory's gateway/
 # folder with `docker compose --env-file gateway.env`. setup.sh writes gateway.env
-# (GLM_DIR, GLM_LOG_DIR, GLM_UID, GLM_GID, GLM_TAILSCALE_IP) and pulls these images.
-# With --with-vanta it also sets GLM_VANTA=1 and VANTA_TOKEN_FILE.
+# (GLM_DIR, GLM_LOG_DIR, GLM_UID, GLM_GID, GLM_ADM_GID, GLM_TAILSCALE_IP,
+# GLM_TAILSCALE_NAME) and pulls these images. With --with-vanta it also sets GLM_VANTA=1,
+# VANTA_TOKEN_FILE and VANTA_LOG_DIR.
 # All containers use the host network and run as the installation owner. Only Traefik
 # listens beyond loopback, and only on the Tailscale address; nothing listens on the LAN.
 #   :8000  Traefik (Tailscale address and loopback)   :8001  llama-server (glm53.service)
@@ -9,7 +10,19 @@
 #   :8090  chat archive                               :8091  request normalizer
 #   :8093  key injector (VantaMCPd itself: 8092 MCP, 7420 dashboard)
 #   :4317/4318/4320  OpenTelemetry Collector
+# Monitoring (Traefik publishes only Grafana, at /grafana/):
+#   :3000  Grafana    :9090  Prometheus    :3100/9096  Loki    :12345  Alloy
+#   :9100  node_exporter    :9101  amdgpu exporter
+# Monitoring containers have hard memory limits and a high OOM score, so under memory
+# pressure the kernel stops them before llama-server or the router.
 name: glm53-gateway
+
+x-monitoring: &monitoring
+  network_mode: host
+  user: "${GLM_UID}:${GLM_GID}"
+  read_only: true
+  oom_score_adj: 800
+  restart: unless-stopped
 
 services:
   otel-collector:
@@ -120,3 +133,113 @@ services:
     mem_limit: 1g
     depends_on: [chat-archiver, request-normalizer, key-injector, otel-collector]
     restart: unless-stopped
+
+  # --- Monitoring ---------------------------------------------------------------------
+  prometheus:
+    <<: *monitoring
+    image: prom/prometheus:v3.17.0@sha256:a6f2ddb4d32d78318cb4b13444db5bc15121785be19b74599ae1067a9a20761c
+    command:
+      - --config.file=/etc/prometheus/prometheus.yaml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=30d
+      - --storage.tsdb.retention.size=8GB
+      - --web.listen-address=127.0.0.1:9090
+      - --web.enable-otlp-receiver
+    volumes:
+      - ./prometheus.yaml:/etc/prometheus/prometheus.yaml:ro
+      - ./state/prometheus:/prometheus
+      - ${GLM_DIR}/api-key:/run/secrets/api-key:ro
+    mem_limit: 512m
+
+  loki:
+    <<: *monitoring
+    image: grafana/loki:3.7.11@sha256:4c86f2ad5003304c8da84d29da2279b04eb999d716f8089c88e4fa4a44b0781e
+    command: ["-config.file=/etc/loki/loki.yaml"]
+    environment:
+      GOMEMLIMIT: 600MiB
+    volumes:
+      - ./loki.yaml:/etc/loki/loki.yaml:ro
+      - ./state/loki:/loki
+    mem_limit: 768m
+
+  # Reads the journal through the adm group (Ubuntu's journal ACL) and, with Vanta,
+  # its audit log directory; both read-only.
+  alloy:
+    <<: *monitoring
+    image: grafana/alloy:v1.22.1@sha256:74a1164f67d9ca7aa08e2d83cbe757bfcc1347376f89b90ac41ab1b668881ee9
+    group_add: ["${GLM_ADM_GID:-4}"]
+    command:
+      - run
+      - --server.http.listen-addr=127.0.0.1:12345
+      - --storage.path=/var/lib/alloy
+      - --disable-reporting
+      - /etc/alloy/config.alloy
+    environment:
+      GOMEMLIMIT: 200MiB
+    tmpfs:
+      - /tmp:rw,mode=1777
+    volumes:
+      - ./alloy.alloy:/etc/alloy/config.alloy:ro
+      - ./state/alloy:/var/lib/alloy
+      - /var/log/journal:/var/log/journal:ro
+      - /run/log/journal:/run/log/journal:ro
+      - /etc/machine-id:/etc/machine-id:ro
+      - ${VANTA_LOG_DIR:-./state/no-vanta-logs}:/var/log/vanta:ro
+    mem_limit: 256m
+    depends_on: [loki]
+
+  node-exporter:
+    <<: *monitoring
+    image: prom/node-exporter:v1.13.1@sha256:7296504d4ada44b7d7ab4431e27e9f9900d8488f8d55842f4b12ae2704e16dfe
+    pid: host
+    command: ["--path.rootfs=/host", "--path.udev.data=/host/run/udev/data",
+              "--web.listen-address=127.0.0.1:9100"]
+    volumes:
+      - /:/host:ro,rslave
+    mem_limit: 64m
+
+  gpu-exporter:
+    <<: *monitoring
+    image: python:3.14-alpine@sha256:3b0500378d9f0ed11b79634d633a65757fca197f927cbdbe06999ca3dadd7880
+    command: ["python3", "-u", "/app/gpu-exporter.py"]
+    volumes:
+      - ./gpu-exporter.py:/app/gpu-exporter.py:ro
+    mem_limit: 64m
+
+  # Traefik publishes it at /grafana/ (tailnet and localhost only). Anonymous visitors
+  # are Viewers; editing needs the admin login (password file created by setup.sh).
+  grafana:
+    <<: *monitoring
+    image: grafana/grafana-oss:13.0.2@sha256:5dad0df181cb644a14e13617b913b261a54f7d4fd4510721dba420929f35bea2
+    environment:
+      GOMEMLIMIT: 600MiB
+      # Grafana looks up the current user, which has no passwd entry in the image.
+      USER: grafana
+      HOME: /tmp
+      GF_SERVER_HTTP_ADDR: 127.0.0.1
+      GF_SERVER_HTTP_PORT: "3000"
+      GF_SERVER_ROOT_URL: http://${GLM_TAILSCALE_NAME:-localhost}:8000/grafana/
+      GF_SERVER_SERVE_FROM_SUB_PATH: "true"
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD__FILE: /run/secrets/grafana-admin-password
+      GF_SECURITY_DISABLE_GRAVATAR: "true"
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_USERS_ALLOW_ORG_CREATE: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES: "false"
+      GF_NEWS_NEWS_FEED_ENABLED: "false"
+      GF_PLUGINS_PREINSTALL_DISABLED: "true"
+      GF_LOG_LEVEL: warn
+    tmpfs:
+      - /tmp:rw,mode=1777
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana-dashboards:ro
+      - ./state/grafana:/var/lib/grafana
+      - ${GLM_DIR}/grafana-admin-password:/run/secrets/grafana-admin-password:ro
+    # Grafana 13 uses about 370 MiB after startup.
+    mem_limit: 768m
+    depends_on: [prometheus, loki]

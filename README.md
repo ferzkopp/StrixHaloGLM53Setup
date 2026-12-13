@@ -18,6 +18,9 @@ devices on your **Tailscale** tailnet.
   effort, and a size-bounded OpenTelemetry archive of chat requests and responses.
 - **VantaMCPd** (optional, `--with-vanta`): integrated through its HTTP mode at `/mcp`,
   with its dashboard at `/vanta/` (see [VantaMCPd](#vantamcpd-cluster-tools-over-mcp-optional)).
+- **Monitoring**: Grafana at `/grafana/` (read-only without login) with Prometheus
+  metrics for the model, GPU, unified memory and host, and Loki logs from journald,
+  Traefik and Vanta's audit log (see [Monitoring](#monitoring-grafana-prometheus-and-loki)).
 - **Clients**: any OpenAI-compatible client, including GitHub Copilot in VS Code
   (see [GitHub Copilot in VS Code](#github-copilot-in-vs-code)).
 - **Measured**: decode about 20–28 tokens/s, and a quality benchmark suite with results
@@ -26,7 +29,7 @@ devices on your **Tailscale** tailnet.
 ```mermaid
 %%{init: {"flowchart": {"curve": "linear", "nodeSpacing": 30, "rankSpacing": 35}}}%%
 flowchart TB
-    clients["Tailnet clients (100.64.0.0/10)<br/>VS Code Copilot, MCP clients<br/>OpenAI-compatible apps"]
+    clients["Tailnet clients (100.64.0.0/10)<br/>VS Code Copilot, MCP clients<br/>OpenAI-compatible apps, browsers"]
     lan["LAN clients"]
     traefik["Traefik :8000<br/>Tailscale IP + 127.0.0.1 only<br/>Tailnet/localhost allowlist"]
     injector["Key injector :8093<br/>Model key, Vanta token"]
@@ -38,13 +41,19 @@ flowchart TB
     archiver["Chat archiver :8090"]
     otel["OpenTelemetry<br/>Collector"]
     logs[("/data/logs/otel<br/>Rotating JSONL files")]
+    grafana["Grafana :3000<br/>Anonymous read-only"]
+    prom[("Prometheus :9090<br/>Metrics, 30 days")]
+    loki[("Loki :3100<br/>Logs, 30 days")]
+    alloy["Grafana Alloy<br/>journald, Vanta audit log"]
+    exporters["node_exporter :9100<br/>amdgpu exporter :9101"]
 
-    clients -->|"Tailscale, no client keys<br/>/v1, /direct/v1, /mcp, /vanta/"| traefik
+    clients -->|"Tailscale, no client keys<br/>/v1, /direct/v1, /mcp, /vanta/, /grafana/"| traefik
     traefik -->|"/v1 + model key"| normalizer
     normalizer -->|"Adapt extensions and preserve context"| router
     router -->|"reasoning_effort: low / high"| llama
     traefik -->|"/direct/v1 + model key, /health"| llama
     traefik -->|"/mcp + Vanta token, /vanta/"| vanta
+    traefik -->|"/grafana/"| grafana
     traefik -. "forwardAuth: key for the route" .-> injector
     vanta -->|"SSH"| nodes
     lan -. "Refused: no LAN listener" .-x traefik
@@ -53,6 +62,14 @@ flowchart TB
     traefik -. "OTLP telemetry" .-> otel
     router -. "Traces" .-> otel
     otel -. "Write to disk" .-> logs
+    otel -. "Traefik metrics" .-> prom
+    otel -. "Access logs" .-> loki
+    prom -. "Scrape (model key)" .-> llama
+    prom -. "Scrape" .-> exporters
+    vanta -. "Audit log file" .-> alloy
+    alloy -. "Push" .-> loki
+    grafana -. "Query" .-> prom
+    grafana -. "Query" .-> loki
 
     classDef client fill:#f1f5f9,stroke:#64748b,color:#0f172a
     classDef blocked fill:#fee2e2,stroke:#dc2626,color:#7f1d1d
@@ -61,6 +78,7 @@ flowchart TB
     classDef inference fill:#ede9fe,stroke:#7c3aed,color:#4c1d95
     classDef mcp fill:#fef9c3,stroke:#ca8a04,color:#713f12
     classDef telemetry fill:#dcfce7,stroke:#16a34a,color:#14532d
+    classDef monitoring fill:#ccfbf1,stroke:#0d9488,color:#134e4a
     class clients client
     class lan blocked
     class traefik,normalizer,router api
@@ -68,23 +86,26 @@ flowchart TB
     class llama inference
     class vanta,nodes mcp
     class archiver,otel,logs telemetry
-    linkStyle 0,1,2,3,4,5 stroke:#2563eb,stroke-width:2px
-    linkStyle 6 stroke:#ea580c,stroke-width:1.5px
-    linkStyle 7 stroke:#ca8a04,stroke-width:1.5px
-    linkStyle 8 stroke:#dc2626,stroke-width:1.5px
-    linkStyle 9,10,11,12,13 stroke:#16a34a,stroke-width:1.5px
+    class grafana,prom,loki,alloy,exporters monitoring
+    linkStyle 0,1,2,3,4,5,6 stroke:#2563eb,stroke-width:2px
+    linkStyle 7 stroke:#ea580c,stroke-width:1.5px
+    linkStyle 8 stroke:#ca8a04,stroke-width:1.5px
+    linkStyle 9 stroke:#dc2626,stroke-width:1.5px
+    linkStyle 10,11,12,13,14 stroke:#16a34a,stroke-width:1.5px
+    linkStyle 15,16,17,18,19,20,21,22 stroke:#0d9488,stroke-width:1.5px
 ```
 
-**Solid blue arrows** show API and MCP traffic, the **orange arrow** the key lookup,
-and **dashed green arrows** chat capture and telemetry (traces, access logs and
-metrics). Traefik listens only on the Tailscale address and `127.0.0.1`; every other
-listener binds loopback, so LAN connections are refused (**red**). Clients send no
-keys: for each API request, Traefik asks the key injector for the route's key and
-adds it, and the router, llama-server and VantaMCPd still check it, so the backends
-answer only the gateway. All server components run on the Strix Halo: Traefik, the
-key injector, normalizer, router, archiver and collector in Docker (`glm53-gateway`),
-llama-server as `glm53.service`, and VantaMCPd as its own service, which reaches the
-nodes it manages over SSH.
+**Solid blue arrows** show API, MCP and dashboard traffic, the **orange arrow** the key
+lookup, **dashed green arrows** chat capture and telemetry files, and **dashed teal
+arrows** monitoring. Traefik listens only on the Tailscale address and `127.0.0.1`;
+every other listener binds loopback, so LAN connections are refused (**red**). Clients
+send no keys: for each API request, Traefik asks the key injector for the route's key
+and adds it, and the router, llama-server and VantaMCPd still check it, so the backends
+answer only the gateway. Of the monitoring stack, only Grafana is published. All server
+components run on the Strix Halo: Traefik, the key injector, normalizer, router,
+archiver, collector and monitoring stack in Docker (`glm53-gateway`), llama-server as
+`glm53.service`, and VantaMCPd as its own service, which reaches the nodes it manages
+over SSH.
 
 ## Installation
 
@@ -167,9 +188,10 @@ sudo -v
 
 Options:
 
-- `--with-vanta [--vanta-token FILE]` (off by default): route `/mcp` and `/vanta/` to a
-  [VantaMCPd](https://github.com/ferzkopp/VantaMCPd) HTTP daemon already running on
-  this host; see [VantaMCPd](#vantamcpd-cluster-tools-over-mcp-optional).
+- `--with-vanta [--vanta-token FILE] [--vanta-logs DIR]` (off by default): route `/mcp`
+  and `/vanta/` to a [VantaMCPd](https://github.com/ferzkopp/VantaMCPd) HTTP daemon
+  already running on this host, and ship its audit log to Grafana; see
+  [VantaMCPd](#vantamcpd-cluster-tools-over-mcp-optional).
 - `--log-dir DIR`: log directory (default: `/data/logs` if `/data` exists,
   otherwise `logs/` in the install directory).
 
@@ -178,7 +200,8 @@ the gateway always serves the Tailscale address and localhost only.
 
 `setup.sh` performs these steps, in order:
 
-1. Checks that Tailscale is connected and records this host's Tailscale address. Installs
+1. Checks that Tailscale is connected and records this host's Tailscale address and
+   MagicDNS name. Installs
    `ca-certificates`, `curl`, `git`, `python3` and `tar` through apt, and `docker.io` and
    `docker-compose-v2` unless Docker with the compose plugin is already installed.
 2. Copies the serving files (`check-ready.py`, `check-endpoint.py`, `download-model.py`,
@@ -186,13 +209,15 @@ the gateway always serves the Tailscale address and localhost only.
    the install directory. It records that directory in the clone's `install-dir` file,
    which the benchmark scripts read.
 3. Downloads the pinned runtime, verifies its SHA256 and extracts it to `runtime/`.
-4. Generates a fresh model key (`api-key`, mode 0600). Only the gateway uses it.
+4. Generates a fresh model key (`api-key`, mode 0600), which only the gateway uses, and
+   a Grafana admin password (`grafana-admin-password`, mode 0600).
 5. Sets the listen addresses: llama-server on `127.0.0.1:8001`, Traefik on port 8000 of
    the Tailscale address and `127.0.0.1`. If ufw is active, it allows port 8000 on
    `tailscale0` and removes LAN rules from earlier versions (see
    [Security model](#security-model)).
-6. Writes `gateway/gateway.env` and pulls the pinned gateway images (see
-   [Gateway](#gateway-semantic-routing-and-chat-archive)).
+6. Writes `gateway/gateway.env` and pulls the pinned gateway and monitoring images (see
+   [Gateway](#gateway-semantic-routing-and-chat-archive) and
+   [Monitoring](#monitoring-grafana-prometheus-and-loki)).
 7. Installs the GTT drop-in and runs `update-grub`.
 8. Downloads all four pinned model shards into `models/`. Partial files resume, and
    each shard's SHA256 is verified.
@@ -237,10 +262,13 @@ checks the [security model](#security-model):
   requests without the model key.
 - The model, gateway and Vanta ports listen only on loopback, except Traefik on the
   Tailscale address, which must still be this host's.
-- Each Tailscale URL serves `/v1/models` without a key, and every LAN address refuses
-  connections to port 8000.
+- Each Tailscale URL serves `/v1/models` and Grafana without a key, and every LAN
+  address refuses connections to port 8000.
 
-It prints the endpoint URLs:
+It checks the [monitoring stack](#monitoring-grafana-prometheus-and-loki) too: Grafana
+shows its dashboards to anonymous visitors but refuses their edits and accepts the admin
+password, Prometheus scrapes all targets and receives Traefik's metrics, and Loki holds
+journald, Traefik and Vanta logs. It prints the endpoint URLs and the Grafana URL:
 
 ```text
 Endpoint URLs (OpenAI-compatible, model glm-5.3-flash; no API key needed):
@@ -331,7 +359,8 @@ read-only root filesystems and memory limits, and use pinned image digests:
 | chat-archiver | `python:3.14-alpine` | `gateway/chat-archiver.py`: pairs request and response, rebuilds streamed answers, drops credentials | ~20 MiB |
 | otel-collector | `opentelemetry-collector-contrib:0.167.0` | Writes size-bounded OTLP JSON files | ~50 MiB |
 
-The whole gateway uses about 2.5–4 GiB of the roughly 13 GiB left after GLM loads.
+The whole gateway uses about 2.5–4 GiB of the roughly 13 GiB left after GLM loads; the
+[monitoring stack](#monitoring-grafana-prometheus-and-loki) adds about 0.7 GiB.
 
 **Semantic routing.** Vela 2.0 0.3B runs on the CPU and classifies requests in about
 40 ms. Its 1.2 GB download is cached in `gateway/state/router-models` on first
@@ -370,8 +399,8 @@ one batch per line:
 |---|---|---|
 | `chat.jsonl` | One `gen_ai.client.inference.operation.details` log record per chat exchange: input messages, output messages with reasoning and tool calls, tool definitions, token usage, llama.cpp timings, routing decision, status and duration | 10 × 512 MiB (5 GiB) |
 | `traces.jsonl` | Traefik and router spans (signal evaluation, decision, upstream request) | 4 × 128 MiB |
-| `access.jsonl` | Traefik access logs (no headers) | 4 × 128 MiB |
-| `metrics.jsonl` | Traefik metrics | 2 × 128 MiB |
+| `access.jsonl` | Traefik access logs (no headers); also sent to Loki | 4 × 128 MiB |
+| `metrics.jsonl` | Traefik metrics; also sent to Prometheus | 2 × 128 MiB |
 
 - Each chat record has the trace ID of its Traefik and router spans, so it can be
   joined with `traces.jsonl`.
@@ -437,8 +466,11 @@ python3 /data/glm53/check-endpoint.py       # checks /mcp and /vanta/ and prints
 - Like the model, both paths accept only Tailscale (`100.64.0.0/10`) and localhost
   clients, and Traefik listens only on the Tailscale address and loopback.
 - `/vanta` redirects to `/vanta/`. Traefik sends `Host: 127.0.0.1`, which Vanta requires.
-- Vanta requests are not chat-archived. Vanta keeps its own audit log, and Traefik's
-  access log covers both paths.
+- Vanta requests are not chat-archived. Vanta keeps its own audit log, which Grafana
+  shows on the **VantaMCPd** dashboard (see [Monitoring](#monitoring-grafana-prometheus-and-loki)),
+  and Traefik's access log covers both paths. Setup finds the audit log directory in
+  Vanta's configuration (`monitoring.logDir`, default `~/.vanta/logs`); pass
+  `--vanta-logs DIR` if it is elsewhere.
 - Every tailnet device gets root-level access to every enrolled node through Vanta's
   tools. Restrict who can reach port 8000 with Tailscale ACLs if the tailnet is shared.
   Never commit the token.
@@ -480,6 +512,76 @@ sudo -A systemctl restart vantamcpd glm53-gateway
   gateway also recreates the injector's mount of the replaced file.
 - Clients need no change, because they never hold the token.
 
+## Monitoring: Grafana, Prometheus and Loki
+
+The gateway includes a monitoring stack. Only Grafana is published, at
+`http://<host>.<tailnet>.ts.net:8000/grafana/`, under the same rules as the API: tailnet
+and localhost clients only. Everything else listens on loopback.
+
+| Container | Image | Role | Memory (measured / limit) |
+|---|---|---|---|
+| grafana | `grafana-oss:13.0.2` | Dashboards on `127.0.0.1:3000`, served by Traefik at `/grafana/` | ~370 MiB / 768 MiB |
+| prometheus | `prometheus:v3.17.0` | Metrics on `127.0.0.1:9090`; scrapes llama-server (with the model key), node_exporter and the amdgpu exporter, and receives Traefik's metrics from the collector over OTLP | ~70 MiB / 512 MiB |
+| loki | `loki:3.7.11` | Logs on `127.0.0.1:3100`, single binary on the filesystem | ~100–150 MiB / 768 MiB |
+| alloy | `alloy:v1.22.1` | Ships journald and Vanta's audit log to Loki; `127.0.0.1:12345` | ~60 MiB / 256 MiB |
+| node-exporter | `node-exporter:v1.13.1` | Host CPU, memory, pressure, disk and network on `127.0.0.1:9100` | ~10 MiB / 64 MiB |
+| gpu-exporter | `python:3.14-alpine` | `gateway/gpu-exporter.py` on `127.0.0.1:9101`: GPU busy, GTT and VRAM use, temperature, power and clock from amdgpu sysfs | ~13 MiB / 64 MiB |
+
+- **Memory.** Together about 0.7 GiB; the limits cap it at 2.4 GiB. These containers
+  have a high OOM score (`oom_score_adj: 800`), so under memory pressure the kernel stops
+  them before llama-server or the router.
+- **Retention.** Prometheus keeps 30 days (at most 8 GB) in `gateway/state/prometheus`;
+  Loki keeps 30 days in `gateway/state/loki`.
+- **Access.** Anonymous visitors are Viewers: they see dashboards but cannot edit them
+  or use Explore. Sign in as `admin` with the password in `grafana-admin-password` in the
+  install directory to edit or explore. Provisioned dashboards are read-only; save a copy
+  to change one. Sign-up and new organizations are off.
+- **Privacy.** Loki holds service logs, Traefik access logs (client address, path,
+  status, no headers) and Vanta's commands (secrets redacted by Vanta). Chat prompts and
+  answers stay in the file archive only and never reach Loki or Grafana. Every tailnet
+  device can read these logs.
+
+Dashboards (folder **Strix Halo**):
+
+| Dashboard | Content |
+|---|---|
+| GLM-5.3 on Strix Halo | Decode and prompt speed, MTP draft acceptance, token rates, llama-server queue, gateway requests and p95 latency by route; GTT use, available RAM, swap, memory pressure, GPU busy, power and temperature, CPU and disk; logs: journald warnings and errors, llama-server, each gateway container, Traefik 4xx/5xx, kernel (amdgpu, OOM), SSH and Tailscale |
+| VantaMCPd | Commands per node, agent (MCP tool) commands, failures, sudo use and p95 duration; logs of agent actions, failed commands, the `vantamcpd` service and all commands |
+
+Logs in Loki, by label:
+
+| Source | Selector | Labels |
+|---|---|---|
+| journald | `{job="journal"}` | `unit` (`glm53.service`, `glm53-gateway.service`, `glm53-download.service`, `vantamcpd.service`, `tailscaled.service`, `docker.service`, `ssh.service`, `kernel`), `service_name`, `level`, and `container` for gateway lines |
+| Vanta audit log | `{service_name="vanta"}` | `node`, `origin` (`agent` for MCP tools, `engine` for dashboard polling), `kind`, `ok`; `tool`, `sudo` and `module` as structured metadata |
+| Traefik access log | `{service_name="traefik"}` | Access-log fields (`RouterName`, `DownstreamStatus`, `ClientHost`, `Duration`, …) as structured metadata |
+
+Alloy reads the journal through the `adm` group, which Ubuntu's journal ACL allows,
+and Vanta's log directory read-only. It reads at most the last 24 hours of the journal
+on first start. Loki rejects records that arrive more than an hour older than newer
+records of the same stream, so part of an older Vanta file can be skipped on the first
+import. Backfilled history also appears in queries only after Loki stores it, up to
+30 minutes later (`curl -X POST http://127.0.0.1:3100/flush` stores it at once).
+
+Example queries for **Explore** (as admin):
+
+```text
+{service_name="vanta", origin="agent"} | json | line_format "{{.node}} {{.tool}}: {{.command}}"
+sum by (node) (count_over_time({service_name="vanta", ok="false"}[1h]))
+{unit="glm53-gateway.service", container="semantic-router"} |= "routing_decision"
+{unit="kernel"} |~ "(?i)amdgpu|out of memory"
+```
+
+Reset the admin password (Grafana reads the password file only when it first creates its
+database):
+
+```bash
+cd /data/glm53/gateway   # your install directory
+docker compose --env-file gateway.env exec grafana grafana cli admin reset-admin-password "$(cat ../grafana-admin-password)"
+```
+
+To use a new password, write it to `grafana-admin-password` (mode 0600) first.
+
 ## API
 
 | | |
@@ -520,6 +622,9 @@ Tailscale can use the model and, with `--with-vanta`, VantaMCPd. The LAN cannot.
   `127.0.0.1:8000`). On a shared tailnet, restrict port 8000 with
   [Tailscale ACLs](https://tailscale.com/kb/1018/acls), especially with Vanta, whose
   tools have root access to the enrolled nodes.
+- **Monitoring.** Grafana at `/grafana/` is read-only for these clients; editing needs
+  its admin login. Its dashboards show service, SSH and kernel logs and Vanta's commands,
+  but no chat content. Prometheus, Loki, Alloy and the exporters listen on loopback only.
 - **Firewall.** If ufw is active, setup allows TCP 8000 on `tailscale0` (tagged
   `glm53`) and removes the LAN-range rules of earlier versions. Inactive ufw is left
   unchanged; the listen addresses alone keep the LAN out.
@@ -617,22 +722,24 @@ To update an existing gateway without reloading the inference model, run from
 the updated clone (replace `/data/glm53` with your actual install directory):
 
 ```bash
-install -m 0644 gateway/request-normalizer.py gateway/compose.yaml \
-  gateway/traefik-dynamic.yaml gateway/key-injector.py /data/glm53/gateway/
-install -m 0755 check-endpoint.py /data/glm53/check-endpoint.py
+install -m 0644 gateway/{compose.yaml,traefik-dynamic.yaml,otelcol.yaml,prometheus.yaml,loki.yaml} \
+  gateway/{alloy.alloy,chat-archiver.py,request-normalizer.py,key-injector.py,gpu-exporter.py} \
+  /data/glm53/gateway/
+rm -rf /data/glm53/gateway/grafana && cp -r gateway/grafana /data/glm53/gateway/
+install -m 0644 check-endpoint.py /data/glm53/check-endpoint.py
 cd /data/glm53/gateway
 docker compose --env-file gateway.env config --quiet
-docker compose --env-file gateway.env up -d --remove-orphans --force-recreate \
-  request-normalizer key-injector traefik
+docker compose --env-file gateway.env up -d --remove-orphans
 python3 /data/glm53/check-endpoint.py
 ```
 
-Skip the copy commands if the clone is already the install directory. Recreating
-these containers applies the new services and bind-mounted configuration;
-do not restart `glm53`. Setup reruns also install these files. Installations from
-before the [security model](#security-model) need one setup rerun instead, which
-records the Tailscale address in `gateway.env` and updates the gateway unit. For
-regression tests without Docker or inference, run
+Skip the copy commands if the clone is already the install directory. `up -d`
+recreates only containers whose configuration changed; edits to bind-mounted files
+need `--force-recreate <service>` (Grafana reloads dashboard files by itself). Do not
+restart `glm53`. Setup reruns also install these files. Installations from before the
+[security model](#security-model) or the [monitoring stack](#monitoring-grafana-prometheus-and-loki)
+need one setup rerun instead, which updates `gateway.env`, the gateway unit, the Grafana
+password and the state directories. For regression tests without Docker or inference, run
 `python3 -m unittest discover -s gateway -p 'test_*.py'`.
 
 1. Run `python3 /data/glm53/check-endpoint.py` and pick a Tailscale URL from its list.
@@ -858,8 +965,9 @@ and private content out of git:
 | `runtime/` (about 706 MB) and `downloads/` | `./setup.sh` downloads the pinned archive into the install directory, checks SHA256, and extracts it. |
 | `models/` (95 GB) | `./setup.sh` (or `python3 download-model.py` in the install directory): pinned revision, checks size and SHA256 per shard. |
 | `api-key` | `./setup.sh` generates a fresh model key with mode 0600 in the install directory; only the gateway and backends use it. |
+| `grafana-admin-password` | `./setup.sh` generates it with mode 0600 in the install directory. |
 | `install-dir` | `./setup.sh` records the install directory in the clone for the benchmark scripts. |
-| `gateway/gateway.env`, `gateway/router/`, `gateway/state/` (router model cache, about 1.2 GB) | `./setup.sh` writes the env file and router configuration; the router downloads its model on first start. |
+| `gateway/gateway.env`, `gateway/router/`, `gateway/state/` (router model cache, about 1.2 GB; Prometheus, Loki, Grafana and Alloy data) | `./setup.sh` writes the env file and router configuration; the router downloads its model on first start, and the monitoring stack rebuilds its data. |
 | `logs/` and the log directory | Written by the gateway at runtime; contains full prompts and answers. |
 | `bench/inspect_evals/` and the virtual environments | `bench/setup.sh` (Inspect Evals at a pinned commit, Copilot SDK adapter). |
 | `bench/judge.env`, `bench/copilot-judge/github-token` | Copy `bench/judge.env.example`; create a fine-grained PAT with "Copilot Requests" (mode 600). |
@@ -891,7 +999,9 @@ sudo -A systemctl daemon-reload
 
 # Gateway images (optional)
 docker image rm traefik:v3.8.2 ghcr.io/vllm-project/semantic-router/vllm-sr:v0.5.0 \
-  otel/opentelemetry-collector-contrib:0.167.0 python:3.14-alpine
+  otel/opentelemetry-collector-contrib:0.167.0 python:3.14-alpine \
+  grafana/grafana-oss:13.0.2 prom/prometheus:v3.17.0 grafana/loki:3.7.11 \
+  grafana/alloy:v1.22.1 prom/node-exporter:v1.13.1
 
 # GTT settings
 sudo -A rm /etc/default/grub.d/99-glm53-gtt.cfg
@@ -902,7 +1012,8 @@ sudo -A update-grub
 sudo -A ufw status numbered   # delete the rules commented "glm53" with: sudo -A ufw delete <n>
 ```
 
-Downloads, the chat archive, model key and installed packages remain. Tailscale and
+Downloads, the chat archive, monitoring data (`gateway/state/`), the model key and
+installed packages remain. Tailscale and
 VantaMCPd are not touched.
 
 ## References

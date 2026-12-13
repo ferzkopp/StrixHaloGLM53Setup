@@ -4,10 +4,12 @@ gateway, the routing decision, the unrouted /direct path and the OpenTelemetry c
 It also checks the security boundary: clients need no key (the gateway adds it), the
 backends still reject requests without their key, the gateway listens only on the
 Tailscale address and loopback, and LAN addresses refuse connections. With --with-vanta
-it checks the /mcp and /vanta/ routes to VantaMCPd.
+it checks the /mcp and /vanta/ routes to VantaMCPd. It checks the monitoring stack too:
+Grafana's anonymous read-only access and admin login, Prometheus targets, and the logs in Loki.
 Usage: python3 check-endpoint.py [--wait SECONDS]   (default: wait up to 300 s for loading)
 """
 import argparse
+import base64
 import ipaddress
 import json
 import secrets
@@ -22,8 +24,10 @@ ROOT = Path(__file__).resolve().parent
 PORT = 8000
 MODEL = "glm-5.3-flash"
 CONTAINER_PREFIXES = ("lo", "docker", "br-", "veth", "virbr", "tailscale", "cni", "flannel")
-# Ports of the model, gateway and VantaMCPd; only Traefik (8000) may listen beyond loopback.
-SERVICE_PORTS = {8000, 8001, 8090, 8091, 8093, 8092, 7420, 8898, 8899, 9190, 4317, 4318, 4320}
+# Ports of the model, gateway, VantaMCPd and monitoring; only Traefik (8000) may listen
+# beyond loopback.
+SERVICE_PORTS = {8000, 8001, 8090, 8091, 8093, 8092, 7420, 8898, 8899, 9190, 4317, 4318, 4320,
+                 3000, 9090, 3100, 9096, 7946, 12345, 9100, 9101}
 failures = []
 
 
@@ -142,6 +146,41 @@ def check_vanta(local, token_file):
     report(status == 200 and b'"nodes"' in body, f"/vanta/ dashboard answers without credentials ({status})")
 
 
+def check_monitoring(local, vanta_logs):
+    grafana = f"{local}/grafana"
+    status, _ = request(f"{grafana}/api/health")
+    report(status == 200, f"Grafana answers at {grafana}/ ({status})")
+    status, body = request(f"{grafana}/api/search?type=dash-db")
+    uids = {item.get("uid") for item in json.loads(body)} if status == 200 else set()
+    expected = {"glm53-overview"} | ({"vanta"} if vanta_logs else set())
+    report(expected <= uids, f"anonymous visitors see the provisioned dashboards ({', '.join(sorted(uids)) or status})")
+    status, _ = request(f"{grafana}/api/dashboards/db", body={"dashboard": {"title": "check"}})
+    report(status in (401, 403), f"anonymous visitors cannot edit dashboards ({status})")
+    password_file = ROOT / "grafana-admin-password"
+    if password_file.is_file():
+        basic = base64.b64encode(b"admin:" + password_file.read_text().strip().encode()).decode()
+        status, body = request(f"{grafana}/api/user", headers={"Authorization": "Basic " + basic})
+        report(status == 200 and json.loads(body).get("isGrafanaAdmin") is True,
+               f"Grafana admin login works with {password_file.name} ({status})")
+    else:
+        report(False, f"{password_file} exists")
+
+    status, body = request("http://127.0.0.1:9090/api/v1/targets")
+    targets = json.loads(body)["data"]["activeTargets"] if status == 200 else []
+    down = [t["labels"].get("job", "?") for t in targets if t.get("health") != "up"]
+    report(bool(targets) and not down, f"Prometheus scrapes {len(targets)} targets"
+           + (f" (down: {', '.join(down)})" if down else ""))
+    status, body = request("http://127.0.0.1:9090/api/v1/query?query=count(traefik_entrypoint_requests_total)")
+    result = json.loads(body)["data"]["result"] if status == 200 else []
+    report(bool(result), "Prometheus receives Traefik metrics from the collector (OTLP)")
+
+    status, body = request("http://127.0.0.1:3100/loki/api/v1/label/service_name/values?since=24h")
+    services = set(json.loads(body).get("data") or []) if status == 200 else set()
+    expected = {"glm53", "glm53-gateway", "traefik"} | ({"vanta"} if vanta_logs else set())
+    report(expected <= services, f"Loki has journald, Traefik{' and Vanta' if vanta_logs else ''} logs "
+           f"({', '.join(sorted(services)) or status})")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--wait", type=int, default=300, help="seconds to wait for model loading")
@@ -217,6 +256,7 @@ def main():
     report(path is not None, f"chat archive recorded the exchange ({path or log_dir})")
     if vanta:
         check_vanta(local, gateway.get("VANTA_TOKEN_FILE", ""))
+    check_monitoring(local, vanta and gateway.get("VANTA_LOG_DIR"))
 
     exposed = exposed_listeners(bound_ip)
     report(exposed == [], f"model, gateway and Vanta ports listen only on loopback and {bound_ip}:{PORT}"
@@ -232,6 +272,8 @@ def main():
         if vanta:
             status, _ = request(f"{url}/vanta/api/summary", timeout=10)
             report(status == 200, f"{label} URL serves the Vanta dashboard ({status or 'unreachable'})")
+        status, _ = request(f"{url}/grafana/api/health", timeout=10)
+        report(status == 200, f"{label} URL serves Grafana ({status or 'unreachable'})")
     for name, ip in lan_addresses():
         status, reason = request(f"http://{ip}:{PORT}/health", timeout=5)
         report(status is None, f"LAN ({name}) {ip}:{PORT} refuses connections "
@@ -250,6 +292,9 @@ def main():
         print(f"  Dashboard                {base}/vanta/")
         print(f'  Vanta inventory: "monitoring": {{"trustedOrigins": ["{base}"], '
               f'"publicUrl": "{base}/vanta/"}}')
+    if tailnet:
+        print(f"\nGrafana: {tailnet[0][1]}/grafana/  (read-only without login; admin password in "
+              f"{ROOT / 'grafana-admin-password'})")
     print("Tailnet URLs were tested from this host; Tailscale ACLs decide which devices reach them.")
 
     print(f"\n{'All checks passed.' if not failures else f'{len(failures)} check(s) failed.'}")
