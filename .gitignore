@@ -5,7 +5,7 @@ install-dir
 bench/copilot-judge/github-token
 bench/judge.env
 
-# Large or reproducible artifacts (see README.md "Installation")
+# Large or reproducible artifacts (see docs/repository.md)
 models/
 downloads/
 runtime/

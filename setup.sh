@@ -357,7 +357,7 @@ fi
 [ -s api-key ] || fail "api-key is empty; remove it and rerun setup."
 chmod 600 api-key
 # Grafana reads it only when it creates its database; later changes need
-# 'grafana cli admin reset-admin-password' (see README).
+# 'grafana cli admin reset-admin-password' (see docs/monitoring.md).
 if [ ! -e grafana-admin-password ]; then
   (umask 077; python3 -c 'import secrets; print(secrets.token_urlsafe(18))' > grafana-admin-password)
 fi

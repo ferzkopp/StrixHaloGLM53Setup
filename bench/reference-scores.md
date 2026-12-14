@@ -246,7 +246,7 @@ Official scores are 0–100 (the Inspect eval uses 1–10), and generation uses 
   - Look for a refreshed BFCL leaderboard export.
 ## Additions from a second research pass (2026-12-10)
 
-These values were added to the README results table. V = vendor, I = independent, C = community. Every URL was opened by the research agent unless noted.
+These values were added to the results table in docs/benchmarks.md. V = vendor, I = independent, C = community. Every URL was opened by the research agent unless noted.
 
 | Model | Benchmark | Value | Variant / mode | Type | Source |
 |---|---|---|---|---|---|
