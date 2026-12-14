@@ -552,7 +552,7 @@ Dashboards (folder **Strix Halo**):
 | Dashboard | Content |
 |---|---|
 | GLM-5.3 on Strix Halo | Decode and prompt speed, MTP draft acceptance, token rates, llama-server queue, gateway requests and p95 latency by route; semantic router (from its JSON log in Loki): requests and share per decision, routing overhead, schema rejections and failures, Vela's easy/medium/hard confidences per request, duration and tokens per decision, and a routing log; GTT use, available RAM, swap, memory pressure, GPU busy, power and temperature, CPU and disk; logs: journald warnings and errors, llama-server, each gateway container, Traefik 4xx/5xx, kernel (amdgpu, OOM), SSH and Tailscale |
-| VantaMCPd | Commands per node, agent (MCP tool) commands, failures, sudo use and p95 duration; logs of agent actions, failed commands, the `vantamcpd` service and all commands |
+| VantaMCPd | Node filter; nodes seen, commands, agent commands, failures, timeouts and truncated output, sudo use; commands, failures and p95 duration per node; agent commands per MCP tool and per module, background (engine) work by task, a per-tool summary (nodes, failures, sudo, duration, output size) and a per-node summary (address, commands, failures, duration, output); logs of agent actions with tool parameters, failed commands, the `vantamcpd` service and all commands |
 
 Logs in Loki, by label:
 

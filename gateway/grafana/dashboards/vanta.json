@@ -1,7 +1,7 @@
 {
   "uid": "vanta",
   "title": "VantaMCPd",
-  "description": "Audit log of the SSH commands VantaMCPd runs on the enrolled nodes.",
+  "description": "Audit log of the SSH commands VantaMCPd runs on the enrolled nodes: activity, MCP tools and modules, per-node summary and logs.",
   "tags": [
     "strix-halo"
   ],
@@ -15,7 +15,37 @@
     "to": "now"
   },
   "templating": {
-    "list": []
+    "list": [
+      {
+        "name": "node",
+        "label": "Node",
+        "type": "query",
+        "datasource": {
+          "type": "loki",
+          "uid": "loki"
+        },
+        "query": {
+          "label": "node",
+          "stream": "{service_name=\"vanta\"}",
+          "type": 1,
+          "refId": "A"
+        },
+        "includeAll": true,
+        "multi": true,
+        "allValue": ".+",
+        "refresh": 2,
+        "sort": 1,
+        "current": {
+          "selected": true,
+          "text": [
+            "All"
+          ],
+          "value": [
+            "$__all"
+          ]
+        }
+      }
+    ]
   },
   "annotations": {
     "list": []
@@ -48,6 +78,66 @@
     },
     {
       "type": "stat",
+      "title": "Nodes seen",
+      "description": "Nodes that ran at least one command in the time range.",
+      "datasource": {
+        "type": "loki",
+        "uid": "loki"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "expr": "count(sum by (node) (count_over_time({service_name=\"vanta\", node=~\"$node\"}[$__range])))",
+          "queryType": "instant"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 0,
+          "noValue": "0",
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "none",
+        "textMode": "auto",
+        "justifyMode": "auto"
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 4,
+        "x": 0,
+        "y": 1
+      },
+      "id": 15
+    },
+    {
+      "type": "stat",
       "title": "Commands",
       "description": "SSH commands run by VantaMCPd in the selected range.",
       "datasource": {
@@ -61,7 +151,7 @@
             "type": "loki",
             "uid": "loki"
           },
-          "expr": "sum(count_over_time({service_name=\"vanta\"}[$__range]))",
+          "expr": "sum(count_over_time({service_name=\"vanta\", node=~\"$node\"}[$__range]))",
           "legendFormat": "",
           "instant": true,
           "range": false,
@@ -103,8 +193,8 @@
       "id": 2,
       "gridPos": {
         "h": 4,
-        "w": 6,
-        "x": 0,
+        "w": 4,
+        "x": 4,
         "y": 1
       }
     },
@@ -123,7 +213,7 @@
             "type": "loki",
             "uid": "loki"
           },
-          "expr": "sum(count_over_time({service_name=\"vanta\", origin=\"agent\"}[$__range]))",
+          "expr": "sum(count_over_time({service_name=\"vanta\", node=~\"$node\", origin=\"agent\"}[$__range]))",
           "legendFormat": "",
           "instant": true,
           "range": false,
@@ -165,8 +255,8 @@
       "id": 3,
       "gridPos": {
         "h": 4,
-        "w": 6,
-        "x": 6,
+        "w": 4,
+        "x": 8,
         "y": 1
       }
     },
@@ -185,7 +275,7 @@
             "type": "loki",
             "uid": "loki"
           },
-          "expr": "sum(count_over_time({service_name=\"vanta\", ok=\"false\"}[$__range]))",
+          "expr": "sum(count_over_time({service_name=\"vanta\", node=~\"$node\", ok=\"false\"}[$__range]))",
           "legendFormat": "",
           "instant": true,
           "range": false,
@@ -235,10 +325,136 @@
       "id": 4,
       "gridPos": {
         "h": 4,
-        "w": 6,
+        "w": 4,
         "x": 12,
         "y": 1
       }
+    },
+    {
+      "type": "stat",
+      "title": "Timed out / truncated",
+      "description": "Commands that hit Vanta's timeout, and commands whose output was truncated before it reached the agent.",
+      "datasource": {
+        "type": "loki",
+        "uid": "loki"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "expr": "sum(count_over_time({service_name=\"vanta\", node=~\"$node\"} | json timedOut | timedOut=\"true\" [$__range])) or vector(0)",
+          "queryType": "instant"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "expr": "sum(count_over_time({service_name=\"vanta\", node=~\"$node\"} | json truncated | truncated=\"true\" [$__range])) or vector(0)",
+          "queryType": "instant"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 0,
+          "noValue": "0",
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Value #A"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "timed out"
+              },
+              {
+                "id": "thresholds",
+                "value": {
+                  "mode": "absolute",
+                  "steps": [
+                    {
+                      "color": "green",
+                      "value": null
+                    },
+                    {
+                      "color": "red",
+                      "value": 1
+                    }
+                  ]
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Value #B"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "truncated"
+              },
+              {
+                "id": "thresholds",
+                "value": {
+                  "mode": "absolute",
+                  "steps": [
+                    {
+                      "color": "green",
+                      "value": null
+                    },
+                    {
+                      "color": "red",
+                      "value": 1
+                    }
+                  ]
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "none",
+        "textMode": "auto",
+        "justifyMode": "auto"
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 4,
+        "x": 16,
+        "y": 1
+      },
+      "id": 16
     },
     {
       "type": "stat",
@@ -255,7 +471,7 @@
             "type": "loki",
             "uid": "loki"
           },
-          "expr": "sum(count_over_time({service_name=\"vanta\"} | sudo=\"true\" [$__range]))",
+          "expr": "sum(count_over_time({service_name=\"vanta\", node=~\"$node\"} | sudo=\"true\" [$__range]))",
           "legendFormat": "",
           "instant": true,
           "range": false,
@@ -297,8 +513,8 @@
       "id": 5,
       "gridPos": {
         "h": 4,
-        "w": 6,
-        "x": 18,
+        "w": 4,
+        "x": 20,
         "y": 1
       }
     },
@@ -317,7 +533,7 @@
             "type": "loki",
             "uid": "loki"
           },
-          "expr": "sum by (node) (count_over_time({service_name=\"vanta\"}[$__auto]))",
+          "expr": "sum by (node) (count_over_time({service_name=\"vanta\", node=~\"$node\"}[$__auto]))",
           "legendFormat": "{{node}}"
         }
       ],
@@ -372,7 +588,7 @@
             "type": "loki",
             "uid": "loki"
           },
-          "expr": "sum by (node) (count_over_time({service_name=\"vanta\", origin=\"agent\"}[$__auto]))",
+          "expr": "sum by (node) (count_over_time({service_name=\"vanta\", node=~\"$node\", origin=\"agent\"}[$__auto]))",
           "legendFormat": "agent {{node}}"
         },
         {
@@ -381,7 +597,7 @@
             "type": "loki",
             "uid": "loki"
           },
-          "expr": "sum by (node) (count_over_time({service_name=\"vanta\", ok=\"false\"}[$__auto]))",
+          "expr": "sum by (node) (count_over_time({service_name=\"vanta\", node=~\"$node\", ok=\"false\"}[$__auto]))",
           "legendFormat": "failed {{node}}"
         }
       ],
@@ -432,7 +648,7 @@
             "type": "loki",
             "uid": "loki"
           },
-          "expr": "quantile_over_time(0.95, {service_name=\"vanta\"} | json | unwrap durationMs [$__auto]) by (node)",
+          "expr": "quantile_over_time(0.95, {service_name=\"vanta\", node=~\"$node\"} | json | unwrap durationMs [$__auto]) by (node)",
           "legendFormat": "{{node}}"
         }
       ],
@@ -521,21 +737,21 @@
     },
     {
       "type": "row",
-      "title": "Logs",
-      "id": 10,
+      "title": "Tools and modules",
       "collapsed": false,
+      "panels": [],
       "gridPos": {
         "h": 1,
         "w": 24,
         "x": 0,
         "y": 21
       },
-      "panels": []
+      "id": 17
     },
     {
-      "type": "logs",
-      "title": "Agent actions",
-      "description": "Commands run for MCP tool calls; secrets are redacted by VantaMCPd.",
+      "type": "bargauge",
+      "title": "Agent commands by tool",
+      "description": "SSH commands run for each MCP tool in the time range. One tool call runs one or more commands on each target node.",
       "datasource": {
         "type": "loki",
         "uid": "loki"
@@ -547,7 +763,896 @@
             "type": "loki",
             "uid": "loki"
           },
-          "expr": "{service_name=\"vanta\", origin=\"agent\"} | json | line_format \"{{.node}} {{.tool}} sudo={{.sudo}} exit={{.code}} {{.durationMs}}ms: {{.command}}\"",
+          "expr": "sum by (tool) (count_over_time({service_name=\"vanta\", node=~\"$node\", origin=\"agent\"}[$__range]))",
+          "queryType": "instant"
+        }
+      ],
+      "transformations": [
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {
+              "Time": true
+            }
+          }
+        },
+        {
+          "id": "rowsToFields",
+          "options": {
+            "mappings": [
+              {
+                "fieldName": "tool",
+                "handlerKey": "field.name"
+              },
+              {
+                "fieldName": "Value #A",
+                "handlerKey": "field.value"
+              }
+            ]
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 0,
+          "min": 0,
+          "color": {
+            "mode": "palette-classic"
+          },
+          "displayName": "${__field.name}"
+        },
+        "overrides": []
+      },
+      "options": {
+        "orientation": "horizontal",
+        "displayMode": "basic",
+        "showUnfilled": true,
+        "valueMode": "color",
+        "namePlacement": "left",
+        "sizing": "manual",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "minVizHeight": 22,
+        "maxVizHeight": 26,
+        "minVizWidth": 8
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 0,
+        "y": 22
+      },
+      "id": 18
+    },
+    {
+      "type": "bargauge",
+      "title": "Agent commands by module",
+      "description": "SSH commands per Vanta module (the moduleId of cluster_call_module_tool and cluster_install_module); built-in tools count as core.",
+      "datasource": {
+        "type": "loki",
+        "uid": "loki"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "expr": "sum by (module) (count_over_time({service_name=\"vanta\", node=~\"$node\", origin=\"agent\"}[$__range]))",
+          "queryType": "instant"
+        }
+      ],
+      "transformations": [
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {
+              "Time": true
+            }
+          }
+        },
+        {
+          "id": "rowsToFields",
+          "options": {
+            "mappings": [
+              {
+                "fieldName": "module",
+                "handlerKey": "field.name"
+              },
+              {
+                "fieldName": "Value #A",
+                "handlerKey": "field.value"
+              }
+            ]
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 0,
+          "min": 0,
+          "color": {
+            "mode": "palette-classic"
+          },
+          "displayName": "${__field.name}"
+        },
+        "overrides": []
+      },
+      "options": {
+        "orientation": "horizontal",
+        "displayMode": "basic",
+        "showUnfilled": true,
+        "valueMode": "color",
+        "namePlacement": "left",
+        "sizing": "manual",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "minVizHeight": 22,
+        "maxVizHeight": 26,
+        "minVizWidth": 8
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 8,
+        "y": 22
+      },
+      "id": 19
+    },
+    {
+      "type": "timeseries",
+      "title": "Background (engine) commands",
+      "description": "Commands Vanta runs on its own, by task: job monitoring (state polling, job runner setup and cleanup) and the dashboard's module refresh. Agent commands are not included.",
+      "datasource": {
+        "type": "loki",
+        "uid": "loki"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "expr": "sum by (task) (count_over_time({service_name=\"vanta\", node=~\"$node\", origin=\"engine\"} | label_format task=`{{ if .tool }}{{ .tool }}{{ else }}job monitoring{{ end }}` [$__interval]))",
+          "queryType": "range",
+          "legendFormat": "{{task}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 0,
+          "custom": {
+            "drawStyle": "bars",
+            "lineWidth": 1,
+            "fillOpacity": 80,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {
+              "mode": "normal",
+              "group": "A"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "interval": "5m",
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 16,
+        "y": 22
+      },
+      "id": 20
+    },
+    {
+      "type": "timeseries",
+      "title": "Agent commands by tool",
+      "description": "Agent SSH commands per interval, stacked by MCP tool.",
+      "datasource": {
+        "type": "loki",
+        "uid": "loki"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "expr": "sum by (tool) (count_over_time({service_name=\"vanta\", node=~\"$node\", origin=\"agent\"}[$__interval]))",
+          "queryType": "range",
+          "legendFormat": "{{tool}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 0,
+          "custom": {
+            "drawStyle": "bars",
+            "lineWidth": 1,
+            "fillOpacity": 80,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {
+              "mode": "normal",
+              "group": "A"
+            }
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Failed"
+            },
+            "properties": [
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "type": "color-text"
+                }
+              },
+              {
+                "id": "thresholds",
+                "value": {
+                  "mode": "absolute",
+                  "steps": [
+                    {
+                      "color": "green",
+                      "value": null
+                    },
+                    {
+                      "color": "red",
+                      "value": 1
+                    }
+                  ]
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "interval": "5m",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 30
+      },
+      "id": 21
+    },
+    {
+      "type": "table",
+      "title": "Tool summary (time range)",
+      "description": "Per MCP tool: SSH commands, distinct nodes, failures, sudo use, duration p50/p95 and average output size returned to the agent.",
+      "datasource": {
+        "type": "loki",
+        "uid": "loki"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "expr": "sum by (tool) (count_over_time({service_name=\"vanta\", node=~\"$node\", origin=\"agent\"}[$__range]))",
+          "queryType": "instant"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "expr": "count by (tool) (sum by (tool, node) (count_over_time({service_name=\"vanta\", node=~\"$node\", origin=\"agent\"}[$__range])))",
+          "queryType": "instant"
+        },
+        {
+          "refId": "C",
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "expr": "sum by (tool) (count_over_time({service_name=\"vanta\", node=~\"$node\", origin=\"agent\", ok=\"false\"}[$__range]))",
+          "queryType": "instant"
+        },
+        {
+          "refId": "D",
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "expr": "sum by (tool) (count_over_time({service_name=\"vanta\", node=~\"$node\", origin=\"agent\"} | sudo=\"true\" [$__range]))",
+          "queryType": "instant"
+        },
+        {
+          "refId": "E",
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "expr": "quantile_over_time(0.5, {service_name=\"vanta\", node=~\"$node\", origin=\"agent\"} | json durationMs | unwrap durationMs | __error__=\"\" [$__range]) by (tool)",
+          "queryType": "instant"
+        },
+        {
+          "refId": "F",
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "expr": "quantile_over_time(0.95, {service_name=\"vanta\", node=~\"$node\", origin=\"agent\"} | json durationMs | unwrap durationMs | __error__=\"\" [$__range]) by (tool)",
+          "queryType": "instant"
+        },
+        {
+          "refId": "G",
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "expr": "avg by (tool) (avg_over_time({service_name=\"vanta\", node=~\"$node\", origin=\"agent\"} | json bytesOut | unwrap bytesOut | __error__=\"\" [$__range]))",
+          "queryType": "instant"
+        }
+      ],
+      "transformations": [
+        {
+          "id": "labelsToFields",
+          "options": {
+            "mode": "columns"
+          }
+        },
+        {
+          "id": "merge",
+          "options": {}
+        },
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {
+              "Time": true
+            },
+            "indexByName": {
+              "tool": 0,
+              "Value #A": 1,
+              "Value #B": 2,
+              "Value #C": 3,
+              "Value #D": 4,
+              "Value #E": 5,
+              "Value #F": 6,
+              "Value #G": 7
+            },
+            "renameByName": {
+              "tool": "Tool",
+              "Value #A": "Commands",
+              "Value #B": "Nodes",
+              "Value #C": "Failed",
+              "Value #D": "With sudo",
+              "Value #E": "Duration p50",
+              "Value #F": "Duration p95",
+              "Value #G": "Output avg"
+            }
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "align": "auto",
+            "cellOptions": {
+              "type": "auto"
+            }
+          },
+          "decimals": 0,
+          "noValue": "0"
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Commands"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "none"
+              },
+              {
+                "id": "decimals",
+                "value": 0
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Nodes"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "none"
+              },
+              {
+                "id": "decimals",
+                "value": 0
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Failed"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "none"
+              },
+              {
+                "id": "decimals",
+                "value": 0
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "With sudo"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "none"
+              },
+              {
+                "id": "decimals",
+                "value": 0
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Duration p50"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "ms"
+              },
+              {
+                "id": "decimals",
+                "value": 0
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Duration p95"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "ms"
+              },
+              {
+                "id": "decimals",
+                "value": 0
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Output avg"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "decbytes"
+              },
+              {
+                "id": "decimals",
+                "value": 1
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm",
+        "footer": {
+          "show": false
+        },
+        "sortBy": [
+          {
+            "displayName": "Commands",
+            "desc": true
+          }
+        ]
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 30
+      },
+      "id": 22
+    },
+    {
+      "type": "row",
+      "title": "Nodes",
+      "collapsed": false,
+      "panels": [],
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 38
+      },
+      "id": 23
+    },
+    {
+      "type": "table",
+      "title": "Node summary (time range)",
+      "description": "Per node: address, all commands (engine and agent), agent commands, failures, sudo use, duration p50/p95 and total output. A node without recent commands is missing here.",
+      "datasource": {
+        "type": "loki",
+        "uid": "loki"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "expr": "sum by (node, host) (count_over_time({service_name=\"vanta\", node=~\"$node\"} | json host [$__range]))",
+          "queryType": "instant"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "expr": "sum by (node) (count_over_time({service_name=\"vanta\", node=~\"$node\", origin=\"agent\"}[$__range]))",
+          "queryType": "instant"
+        },
+        {
+          "refId": "C",
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "expr": "sum by (node) (count_over_time({service_name=\"vanta\", node=~\"$node\", ok=\"false\"}[$__range]))",
+          "queryType": "instant"
+        },
+        {
+          "refId": "D",
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "expr": "sum by (node) (count_over_time({service_name=\"vanta\", node=~\"$node\"} | sudo=\"true\" [$__range]))",
+          "queryType": "instant"
+        },
+        {
+          "refId": "E",
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "expr": "quantile_over_time(0.5, {service_name=\"vanta\", node=~\"$node\"} | json durationMs | unwrap durationMs | __error__=\"\" [$__range]) by (node)",
+          "queryType": "instant"
+        },
+        {
+          "refId": "F",
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "expr": "quantile_over_time(0.95, {service_name=\"vanta\", node=~\"$node\"} | json durationMs | unwrap durationMs | __error__=\"\" [$__range]) by (node)",
+          "queryType": "instant"
+        },
+        {
+          "refId": "G",
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "expr": "sum by (node) (sum_over_time({service_name=\"vanta\", node=~\"$node\"} | json bytesOut | unwrap bytesOut | __error__=\"\" [$__range]))",
+          "queryType": "instant"
+        }
+      ],
+      "transformations": [
+        {
+          "id": "labelsToFields",
+          "options": {
+            "mode": "columns"
+          }
+        },
+        {
+          "id": "merge",
+          "options": {}
+        },
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {
+              "Time": true
+            },
+            "indexByName": {
+              "node": 0,
+              "host": 1,
+              "Value #A": 2,
+              "Value #B": 3,
+              "Value #C": 4,
+              "Value #D": 5,
+              "Value #E": 6,
+              "Value #F": 7,
+              "Value #G": 8
+            },
+            "renameByName": {
+              "node": "Node",
+              "host": "Host",
+              "Value #A": "Commands",
+              "Value #B": "Agent",
+              "Value #C": "Failed",
+              "Value #D": "With sudo",
+              "Value #E": "Duration p50",
+              "Value #F": "Duration p95",
+              "Value #G": "Output total"
+            }
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "align": "auto",
+            "cellOptions": {
+              "type": "auto"
+            }
+          },
+          "decimals": 0,
+          "noValue": "0"
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Commands"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "none"
+              },
+              {
+                "id": "decimals",
+                "value": 0
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Agent"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "none"
+              },
+              {
+                "id": "decimals",
+                "value": 0
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Failed"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "none"
+              },
+              {
+                "id": "decimals",
+                "value": 0
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "With sudo"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "none"
+              },
+              {
+                "id": "decimals",
+                "value": 0
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Duration p50"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "ms"
+              },
+              {
+                "id": "decimals",
+                "value": 0
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Duration p95"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "ms"
+              },
+              {
+                "id": "decimals",
+                "value": 0
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Output total"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "decbytes"
+              },
+              {
+                "id": "decimals",
+                "value": 1
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Failed"
+            },
+            "properties": [
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "type": "color-text"
+                }
+              },
+              {
+                "id": "thresholds",
+                "value": {
+                  "mode": "absolute",
+                  "steps": [
+                    {
+                      "color": "green",
+                      "value": null
+                    },
+                    {
+                      "color": "red",
+                      "value": 1
+                    }
+                  ]
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm",
+        "footer": {
+          "show": false
+        },
+        "sortBy": [
+          {
+            "displayName": "Commands",
+            "desc": true
+          }
+        ]
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 39
+      },
+      "id": 24
+    },
+    {
+      "type": "row",
+      "title": "Logs",
+      "id": 10,
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 47
+      },
+      "panels": []
+    },
+    {
+      "type": "logs",
+      "title": "Agent actions",
+      "description": "SSH commands that MCP tool calls ran: node, tool, module, sudo, exit code, duration, tool parameters (redacted by Vanta) and command.",
+      "datasource": {
+        "type": "loki",
+        "uid": "loki"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "expr": "{service_name=\"vanta\", node=~\"$node\", origin=\"agent\"} | json | line_format \"{{.node}} {{.tool}} [{{.module}}] sudo={{.sudo}} exit={{.code}} {{.durationMs}}ms {{.parameters}}: {{.command}}\"",
           "queryType": "range"
         }
       ],
@@ -564,7 +1669,7 @@
         "h": 10,
         "w": 24,
         "x": 0,
-        "y": 22
+        "y": 48
       }
     },
     {
@@ -582,7 +1687,7 @@
             "type": "loki",
             "uid": "loki"
           },
-          "expr": "{service_name=\"vanta\", ok=\"false\"} | json | line_format \"{{.node}} {{.origin}} exit={{.code}} {{.error}}: {{.command}}\"",
+          "expr": "{service_name=\"vanta\", node=~\"$node\", ok=\"false\"} | json | line_format \"{{.node}} {{.origin}} exit={{.code}} {{.error}}: {{.command}}\"",
           "queryType": "range"
         }
       ],
@@ -599,7 +1704,7 @@
         "h": 9,
         "w": 12,
         "x": 0,
-        "y": 32
+        "y": 58
       }
     },
     {
@@ -634,7 +1739,7 @@
         "h": 9,
         "w": 12,
         "x": 12,
-        "y": 32
+        "y": 58
       }
     },
     {
@@ -652,7 +1757,7 @@
             "type": "loki",
             "uid": "loki"
           },
-          "expr": "{service_name=\"vanta\"} | json | line_format \"{{.node}} {{.origin}} sudo={{.sudo}} exit={{.code}}: {{.command}}\"",
+          "expr": "{service_name=\"vanta\", node=~\"$node\"} | json | line_format \"{{.node}} {{.origin}} sudo={{.sudo}} exit={{.code}}: {{.command}}\"",
           "queryType": "range"
         }
       ],
@@ -669,7 +1774,7 @@
         "h": 10,
         "w": 24,
         "x": 0,
-        "y": 41
+        "y": 67
       }
     }
   ]
