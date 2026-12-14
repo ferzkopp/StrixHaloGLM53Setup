@@ -1,0 +1,12 @@
+# Dashboards from gateway/grafana/dashboards, in the "Strix Halo" folder. They are
+# read-only in the UI; the admin can save a copy to change one.
+apiVersion: 1
+providers:
+  - name: glm53
+    folder: Strix Halo
+    type: file
+    disableDeletion: true
+    allowUiUpdates: false
+    updateIntervalSeconds: 60
+    options:
+      path: /var/lib/grafana-dashboards

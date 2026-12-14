@@ -34,8 +34,8 @@ if [ "${1:-}" != --print ]; then
   done
   if ! grep -q '^GLM_HOST=[0-9.]\+$' "$GLM_DIR/server.env" ||
      ! grep -q '^GLM_PORT=[0-9]\+$' "$GLM_DIR/server.env"; then
-    echo "server.env needs GLM_HOST (0.0.0.0, or 127.0.0.1 for local only or behind the gateway)" \
-      "and GLM_PORT (8000, or 8001 behind the gateway)." >&2
+    echo "server.env needs GLM_HOST (127.0.0.1, behind the gateway) and GLM_PORT (8001);" \
+      "run setup.sh." >&2
     exit 1
   fi
 fi

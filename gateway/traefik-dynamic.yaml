@@ -1,29 +1,85 @@
 # Traefik dynamic configuration (file provider, reloaded on change).
-#   /health      llama-server health, no key (503 while the model loads)
-#   /direct/...  llama-server without routing: the client's reasoning_effort is kept
-#   everything   request normalizer -> vLLM Semantic Router (reasoning effort)
+# The tailnet is the security boundary. Traefik listens only on the Tailscale address
+# (entry point tailnet) and loopback (entry point local), and every route admits only
+# Tailscale (100.64.0.0/10) and localhost clients. Clients send no keys: key-injector
+# adds the backend credential to each API request (forwardAuth), replacing any client value.
+#   /health      llama-server health
+#   /direct/...  llama-server without routing (model key): the client's reasoning_effort is kept
+#   everything   request normalizer -> vLLM Semantic Router (model key, reasoning effort)
+#   /grafana/    Grafana (monitoring; anonymous read-only, admin login to edit)
 # Chat requests and responses on both API paths are copied to the chat archive.
+# GLM_VANTA=1 (setup.sh --with-vanta) adds VantaMCPd: /mcp -> MCP endpoint (Vanta token),
+# /vanta/ -> monitoring dashboard. The file is a Go template rendered by Traefik.
 http:
   routers:
+{{- if eq (env "GLM_VANTA") "1" }}
+    vanta-mcp:
+      rule: Path(`/mcp`)
+      entryPoints: [tailnet, local]
+      middlewares: [tailnet-only, vanta-key]
+      service: vanta-mcp
+      priority: 250
+    vanta-slash:
+      rule: Path(`/vanta`)
+      entryPoints: [tailnet, local]
+      middlewares: [tailnet-only, vanta-slash]
+      service: vanta-ui
+      priority: 250
+    vanta-ui:
+      rule: PathPrefix(`/vanta/`)
+      entryPoints: [tailnet, local]
+      middlewares: [tailnet-only, strip-vanta]
+      service: vanta-ui
+      priority: 250
+{{- end }}
+    # Grafana serves its own /grafana sub path; anonymous visitors are read-only.
+    grafana:
+      rule: Path(`/grafana`) || PathPrefix(`/grafana/`)
+      entryPoints: [tailnet, local]
+      middlewares: [tailnet-only]
+      service: grafana
+      priority: 250
     health:
       rule: Path(`/health`)
-      entryPoints: [web]
+      entryPoints: [tailnet, local]
+      middlewares: [tailnet-only]
       service: glm-direct
       priority: 300
     direct:
       rule: PathPrefix(`/direct/`)
-      entryPoints: [web]
-      middlewares: [chat-archive, strip-direct]
+      entryPoints: [tailnet, local]
+      middlewares: [tailnet-only, chat-archive, model-key, strip-direct]
       service: glm-direct
       priority: 200
     routed:
       rule: PathPrefix(`/`)
-      entryPoints: [web]
-      middlewares: [chat-archive]
+      entryPoints: [tailnet, local]
+      middlewares: [tailnet-only, chat-archive, model-key]
       service: request-normalizer
       priority: 1
 
   middlewares:
+    tailnet-only:
+      ipAllowList:
+        sourceRange: [100.64.0.0/10, 127.0.0.1/32]
+    # The archive tap runs before these, so it never sees the injected keys.
+    model-key:
+      forwardAuth:
+        address: http://127.0.0.1:8093/model
+        authResponseHeaders: [Authorization]
+{{- if eq (env "GLM_VANTA") "1" }}
+    vanta-key:
+      forwardAuth:
+        address: http://127.0.0.1:8093/vanta
+        authResponseHeaders: [Authorization]
+    vanta-slash:
+      redirectRegex:
+        regex: ^(https?://[^/]+)/vanta$
+        replacement: ${1}/vanta/
+    strip-vanta:
+      stripPrefix:
+        prefixes: [/vanta]
+{{- end }}
     strip-direct:
       stripPrefix:
         prefixes: [/direct]
@@ -54,3 +110,20 @@ http:
       loadBalancer:
         servers:
           - url: http://127.0.0.1:8090
+    grafana:
+      loadBalancer:
+        servers:
+          - url: http://127.0.0.1:3000
+{{- if eq (env "GLM_VANTA") "1" }}
+    # Vanta accepts only loopback Host headers.
+    vanta-mcp:
+      loadBalancer:
+        passHostHeader: false
+        servers:
+          - url: http://127.0.0.1:8092
+    vanta-ui:
+      loadBalancer:
+        passHostHeader: false
+        servers:
+          - url: http://127.0.0.1:7420
+{{- end }}

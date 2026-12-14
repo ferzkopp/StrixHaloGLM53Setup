@@ -63,6 +63,20 @@ class StrictRouter(BaseHTTPRequestHandler):
                 }
                 self.reply(500 if error == "server" else 400, errors[error])
                 return
+            metadata = payload.get("metadata", {})
+            metadata_error = None
+            if len(metadata) > 256:
+                metadata_error = "metadata_entries_limit"
+            elif any(len(key.encode("utf-8")) > 256 or len(value.encode("utf-8")) > 8192
+                     for key, value in metadata.items()):
+                metadata_error = "metadata_field_limit"
+            elif sum(len(key.encode("utf-8")) + len(value.encode("utf-8"))
+                     for key, value in metadata.items()) > 65536:
+                metadata_error = "metadata_limit"
+            if metadata_error:
+                self.reply(400, json.dumps({"error": {"type": "invalid_request_error",
+                                                     "code": metadata_error}}).encode())
+                return
             for field in payload:
                 if field.startswith("client_"):
                     self.reply(400, self.unknown_body(field))
@@ -257,6 +271,178 @@ class NormalizerTests(unittest.TestCase):
                 preserved = json.loads(forwarded.pop("metadata")["compatibility_adapter"])["fields"]
                 self.assertEqual(forwarded, {"messages": [message]})
                 self.assertEqual(preserved[0]["value"], summary)
+
+    def test_metadata_value_boundaries_preserve_exact_json(self):
+        field = {"path": ["messages", 0, "cot_summary"], "value": "", "handling": "reasoning_content"}
+        empty = json.dumps({"fields": [field]}, ensure_ascii=False)
+        prefix_bytes = empty.index('"value": "') + len('"value": "')
+        summaries = ["x" * (size - len(empty)) for size in (8191, 8192, 8193)]
+        summaries.append("x" * (8191 - prefix_bytes) + "\u20ac\U0001f600" + "tail")
+        for summary in summaries:
+            with self.subTest(summary_bytes=len(summary.encode("utf-8"))):
+                field["value"] = summary
+                expected = json.dumps({"fields": [field]}, ensure_ascii=False)
+                status, _, _ = self.request(body=json.dumps({
+                    "messages": [{"role": "assistant", "content": "Ready.", "cot_summary": summary}],
+                }).encode())
+                self.assertEqual(status, 200)
+                forwarded = json.loads(self.router.requests.get(timeout=1)[3])
+                self.assertEqual(forwarded["messages"][0]["reasoning_content"], summary)
+                metadata = forwarded["metadata"]
+                root = metadata["compatibility_adapter"]
+                if len(expected.encode("utf-8")) <= 8192:
+                    self.assertEqual(metadata, {"compatibility_adapter": expected})
+                else:
+                    keys = json.loads(root)["chunks"]
+                    self.assertEqual(set(metadata), {"compatibility_adapter", *keys})
+                    self.assertEqual("".join(metadata[key] for key in keys), expected)
+                    self.assertTrue(all(len(value.encode("utf-8")) <= 8192 for value in metadata.values()))
+                    if "\u20ac" in summary:
+                        self.assertEqual(len(metadata[keys[0]].encode("utf-8")), 8191)
+                self.assertTrue(self.router.requests.empty())
+
+    def test_chunked_metadata_is_rebuilt_on_retry_without_overwriting_caller_keys(self):
+        caller = {"compatibility_adapter": "caller-owned", "compatibility_adapter_3": "also-owned",
+                  "other": "keep"}
+        summary, note = "s" * 9000, "n" * 9000
+        payload = {"metadata": caller, "messages": [
+            {"role": "assistant", "content": "Ready.", "cot_summary": summary, "client_note": note},
+        ]}
+        status, headers, _ = self.request(body=json.dumps(payload).encode())
+        self.assertEqual(status, 200)
+        self.assertIn("retries=1", headers["X-GLM-Compatibility"])
+        for count in (1, 2):
+            forwarded = json.loads(self.router.requests.get(timeout=1)[3])
+            metadata = forwarded["metadata"]
+            self.assertEqual({key: metadata[key] for key in caller}, caller)
+            keys = json.loads(metadata["compatibility_adapter_2"])["chunks"]
+            self.assertEqual(set(metadata), {*caller, "compatibility_adapter_2", *keys})
+            fields = json.loads("".join(metadata[key] for key in keys))["fields"]
+            self.assertEqual(len(fields), count)
+            self.assertEqual(fields[0], {"path": ["messages", 0, "cot_summary"],
+                                         "value": summary, "handling": "reasoning_content"})
+            if count == 2:
+                self.assertEqual(fields[1], {"path": ["messages", 0, "client_note"],
+                                             "value": note, "handling": "message_context"})
+                self.assertIn(note, forwarded["messages"][0]["content"])
+            self.assertEqual(forwarded["messages"][0]["reasoning_content"], summary)
+        self.assertTrue(self.router.requests.empty())
+
+    def test_metadata_capacity_limits_return_explicit_errors_without_forwarding(self):
+        opaque = "o" * 9000
+        preserved = json.dumps({"fields": [
+            {"path": ["messages", 0, "cot_id"], "value": opaque, "handling": "metadata_only"},
+        ]})
+        owned = {
+            "compatibility_adapter": json.dumps({"chunks": ["compatibility_adapter_2", "compatibility_adapter_3"]}),
+            "compatibility_adapter_2": preserved[:8192],
+            "compatibility_adapter_3": preserved[8192:],
+        }
+        padding = {f"pad{i}": "x" * 8192 for i in range(6)}
+        used = sum(len(key) + len(value) for key, value in padding.items())
+        remaining = 65536 - used - len("tail") - sum(len(key) + len(value) for key, value in owned.items())
+        for label, metadata, expected in [
+            ("exact aggregate", {**padding, "tail": "x" * remaining}, 200),
+            ("excess aggregate", {**padding, "tail": "x" * (remaining + 1)}, 413),
+            ("exact entries", {f"key{i}": "" for i in range(253)}, 200),
+            ("excess entries", {f"key{i}": "" for i in range(254)}, 413),
+        ]:
+            with self.subTest(case=label):
+                status, _, body = self.request(body=json.dumps({
+                    "metadata": metadata, "messages": [{"role": "assistant", "cot_id": opaque}],
+                }).encode())
+                self.assertEqual(status, expected)
+                if expected == 200:
+                    forwarded = json.loads(self.router.requests.get(timeout=1)[3])["metadata"]
+                    self.assertEqual({key: forwarded[key] for key in metadata}, metadata)
+                    self.assertEqual(forwarded, {**metadata, **owned})
+                else:
+                    error = json.loads(body)["error"]
+                    self.assertEqual(error["type"], "normalizer_error")
+                    self.assertIn("metadata", error["message"])
+                    self.assertIn("not discarded", error["message"])
+                self.assertTrue(self.router.requests.empty())
+        status, _, body = self.request(body=json.dumps({
+            "messages": [{"role": "assistant", "cot_summary": "x" * 65536}],
+        }).encode())
+        self.assertEqual(status, 413)
+        self.assertIn("not discarded", json.loads(body)["error"]["message"])
+        self.assertTrue(self.router.requests.empty())
+
+    def test_caller_metadata_byte_limits_are_checked_without_rewriting(self):
+        for metadata, expected in [
+            ({"\u00e9" * 128: "keep"}, 200),
+            ({"\u00e9" * 129: "keep"}, 400),
+            ({"caller": "\u20ac" * 2730 + "xx"}, 200),
+            ({"caller": "\u20ac" * 2730 + "xxx"}, 400),
+        ]:
+            with self.subTest(expected=expected, key=next(iter(metadata))[:10]):
+                status, _, body = self.request(body=json.dumps({
+                    "metadata": metadata, "messages": [{"role": "assistant", "cot_id": "opaque"}],
+                }).encode())
+                self.assertEqual(status, expected)
+                if expected == 200:
+                    forwarded = json.loads(self.router.requests.get(timeout=1)[3])["metadata"]
+                    self.assertEqual({key: forwarded[key] for key in metadata}, metadata)
+                else:
+                    self.assertEqual(json.loads(body)["error"]["type"], "normalizer_error")
+                self.assertTrue(self.router.requests.empty())
+
+    def test_metadata_errors_without_adaptation_pass_through_unchanged(self):
+        body = json.dumps({"metadata": {"caller": "x" * 8193},
+                           "messages": [{"role": "user", "content": "Hello."}]}).encode()
+        status, headers, result = self.request(body=body)
+        self.assertEqual(status, 400)
+        self.assertEqual(json.loads(result)["error"]["code"], "metadata_field_limit")
+        self.assertIsNone(headers.get("X-GLM-Compatibility"))
+        self.assertEqual(self.router.requests.get(timeout=1)[3], body)
+        self.assertTrue(self.router.requests.empty())
+
+    def test_post_normalization_logs_are_correlated_size_only_per_attempt(self):
+        caller_key = "private-caller-key"
+        caller_value = "private-caller-value"
+        summary, note = "private-reasoning-" * 600, "private-client-note"
+        payload = {"metadata": {caller_key: caller_value}, "messages": [
+            {"role": "assistant", "content": "private-prompt", "cot_summary": summary,
+             "cot_id": "private-opaque-token", "client_note": note},
+        ]}
+        for path, expected_status, attempts in [
+            ("/v1/chat/completions", 200, 2),
+            ("/v1/chat/completions?error=invalid", 400, 1),
+        ]:
+            with self.subTest(path=path):
+                with patch.object(normalizer.sys, "stderr", new_callable=io.StringIO) as log:
+                    status, _, _ = self.request(path=path, body=json.dumps(payload).encode(), headers={
+                        "Authorization": "Bearer test-key", "X-Request-ID": "diagnostic-request",
+                    })
+                self.assertEqual(status, expected_status)
+                normalized = [json.loads(line.removeprefix("normalizer: normalized "))
+                              for line in log.getvalue().splitlines() if line.startswith("normalizer: normalized ")]
+                upstream = [json.loads(line.removeprefix("normalizer: upstream "))
+                            for line in log.getvalue().splitlines() if line.startswith("normalizer: upstream ")]
+                self.assertEqual(len(normalized), attempts)
+                self.assertEqual(len(upstream), attempts)
+                for attempt, (record, response) in enumerate(zip(normalized, upstream), 1):
+                    body = self.router.requests.get(timeout=1)[3]
+                    metadata = json.loads(body)["metadata"]
+                    self.assertEqual(record["request_id"], "diagnostic-request")
+                    self.assertEqual(record["attempt"], attempt)
+                    self.assertEqual(record["body_bytes"], len(body))
+                    self.assertEqual(record["preserved"], 2 + (attempt - 1))
+                    self.assertEqual(record["context"], attempt)
+                    self.assertEqual(record["metadata_entries"], len(metadata))
+                    self.assertEqual(record["metadata_bytes"], sum(
+                        len(key.encode("utf-8")) + len(value.encode("utf-8"))
+                        for key, value in metadata.items()))
+                    self.assertEqual(record["metadata_sizes"], [
+                        {"key_bytes": len(key.encode("utf-8")), "value_bytes": len(value.encode("utf-8")),
+                         "adapter_owned": key != caller_key} for key, value in metadata.items()])
+                    self.assertEqual(response, {"request_id": "diagnostic-request", "attempt": attempt,
+                                                "status": expected_status if attempt == attempts else 400})
+                for secret in (caller_key, caller_value, "private-reasoning", note, "private-prompt",
+                               "private-opaque-token", "Bearer", "test-key"):
+                    self.assertNotIn(secret, log.getvalue())
+                self.assertTrue(self.router.requests.empty())
 
     def test_known_extensions_preserve_text_but_do_not_expose_opaque_reasoning(self):
         message = {
@@ -486,6 +672,9 @@ class NormalizerTests(unittest.TestCase):
         for payload, status in [
             ({"messages": [{"role": "assistant", "cot_summary": "Keep."}], "metadata": None}, 400),
             ({"messages": [{"role": "user", "content": 17, "copilot_references": ["Keep."]}]}, 400),
+            ({"messages": [{"role": "assistant", "cot_id": "\ud800"}]}, 400),
+            ({"messages": [{"role": "assistant", "cot_id": "opaque"}],
+              "metadata": {"caller": "\ud800"}}, 400),
         ]:
             with self.subTest(payload=payload):
                 actual, _, body = self.request(body=json.dumps(payload).encode())

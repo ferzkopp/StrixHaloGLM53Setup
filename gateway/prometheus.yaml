@@ -1,0 +1,37 @@
+# Prometheus for the GLM-5.3 gateway (loopback 127.0.0.1:9090; Grafana is the only client).
+# It scrapes the exporters below and receives Traefik's metrics from the OpenTelemetry
+# Collector over OTLP (/api/v1/otlp). Retention: 30 days or 8 GB (compose.yaml flags).
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+otlp:
+  promote_resource_attributes: [service.name, service.instance.id]
+
+storage:
+  tsdb:
+    # OTLP pushes can arrive slightly out of order.
+    out_of_order_time_window: 30m
+
+scrape_configs:
+  # llama-server's /metrics needs the model key, like every other backend request.
+  - job_name: llama-server
+    authorization:
+      credentials_file: /run/secrets/api-key
+    static_configs:
+      - targets: [127.0.0.1:8001]
+  - job_name: node
+    static_configs:
+      - targets: [127.0.0.1:9100]
+  - job_name: amdgpu
+    static_configs:
+      - targets: [127.0.0.1:9101]
+  - job_name: prometheus
+    static_configs:
+      - targets: [127.0.0.1:9090]
+  - job_name: loki
+    static_configs:
+      - targets: [127.0.0.1:3100]
+  - job_name: alloy
+    static_configs:
+      - targets: [127.0.0.1:12345]

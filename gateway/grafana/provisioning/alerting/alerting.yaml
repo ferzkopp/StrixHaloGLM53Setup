@@ -1,0 +1,2 @@
+# No alert rules are provisioned yet; add Grafana alerting files here.
+apiVersion: 1

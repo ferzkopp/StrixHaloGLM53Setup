@@ -4,6 +4,7 @@ import http.client
 import json
 import re
 import sys
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 
@@ -12,6 +13,11 @@ UPSTREAM = ("127.0.0.1", 8899)
 MAX_BODY = 16 * 1024 * 1024
 MAX_ERROR_BODY = 64 * 1024
 MAX_COMPAT_RETRIES = 16
+# Pinned semantic-router v0.5.0 llmprotocol limits, measured in UTF-8 bytes.
+MAX_METADATA_BYTES = 64 * 1024
+MAX_METADATA_ENTRIES = 256
+MAX_METADATA_KEY_BYTES = 256
+MAX_METADATA_VALUE_BYTES = 8 * 1024
 OPAQUE_FIELDS = {"cot_id", "reasoning_opaque", "signature", "encrypted", "encrypted_content"}
 REASONING_FIELDS = ("cot_summary", "reasoning_text", "thinking")
 CLIENT_FIELDS = REASONING_FIELDS + (
@@ -61,7 +67,7 @@ class CompatibilityAdapter:
         self.payload = payload
         self.fields = []
         self.retries = 0
-        self.metadata_key = None
+        self.metadata_keys = []
 
     def context_message(self, path):
         messages = self.payload.get("messages")
@@ -169,22 +175,50 @@ class CompatibilityAdapter:
             self.preserve(location, node.pop(field))
         return True
 
-    def encode(self, original):
-        if not self.fields:
-            return original
+    def encode_metadata(self):
         metadata = self.payload.get("metadata", {})
-        if not isinstance(metadata, dict) or any(not isinstance(value, str) for value in metadata.values()):
+        if not isinstance(metadata, dict) or any(
+                not isinstance(key, str) or not isinstance(value, str) for key, value in metadata.items()):
             raise RequestError(400, "Request metadata must be an object of strings to preserve compatibility data")
-        if self.metadata_key is None:
-            key = "compatibility_adapter"
-            suffix = 1
+        metadata = {key: value for key, value in metadata.items() if key not in self.metadata_keys}
+        if any(len(key.encode("utf-8")) > MAX_METADATA_KEY_BYTES
+               or len(value.encode("utf-8")) > MAX_METADATA_VALUE_BYTES
+               for key, value in metadata.items()):
+            raise RequestError(400, "Caller metadata key or value exceeds router limits")
+        data = json.dumps({"fields": self.fields}, ensure_ascii=False).encode("utf-8")
+        if len(data) > MAX_METADATA_BYTES:
+            raise RequestError(413, "Adapted request metadata exceeds router limits; compatibility data was not discarded")
+        chunks = []
+        offset = 0
+        while offset < len(data):
+            end = min(offset + MAX_METADATA_VALUE_BYTES, len(data))
+            while end < len(data) and data[end] & 0xC0 == 0x80:
+                end -= 1
+            chunks.append(data[offset:end].decode("utf-8"))
+            offset = end
+        keys = []
+        suffix = 1
+        for value in ([""] + chunks if len(chunks) > 1 else chunks):
+            key = "compatibility_adapter" if suffix == 1 else f"compatibility_adapter_{suffix}"
             while key in metadata:
                 suffix += 1
                 key = f"compatibility_adapter_{suffix}"
-            self.metadata_key = key
+            metadata[key] = value
+            keys.append(key)
+            suffix += 1
+        if len(chunks) > 1:
+            metadata[keys[0]] = json.dumps({"chunks": keys[1:]})
+        total = sum(len(key.encode("utf-8")) + len(value.encode("utf-8")) for key, value in metadata.items())
+        if len(metadata) > MAX_METADATA_ENTRIES or total > MAX_METADATA_BYTES:
+            raise RequestError(413, "Adapted request metadata exceeds router limits; compatibility data was not discarded")
+        self.payload["metadata"] = metadata
+        self.metadata_keys = keys
+
+    def encode(self, original):
+        if not self.fields:
+            return original
         try:
-            metadata[self.metadata_key] = json.dumps({"fields": self.fields}, ensure_ascii=False)
-            self.payload["metadata"] = metadata
+            self.encode_metadata()
             body = bytearray()
             for chunk in json.JSONEncoder(ensure_ascii=True).iterencode(self.payload):
                 if len(body) + len(chunk) > MAX_BODY:
@@ -193,6 +227,8 @@ class CompatibilityAdapter:
             return bytes(body)
         except RecursionError:
             raise RequestError(400, "Chat JSON nesting is too deep") from None
+        except UnicodeEncodeError:
+            raise RequestError(400, "Compatibility data or metadata contains invalid Unicode") from None
 
     def notice(self):
         context = sum(field["handling"] != "metadata_only" for field in self.fields)
@@ -231,6 +267,25 @@ class Handler(BaseHTTPRequestHandler):
             notice = self.adapter.notice()
             self.send_header("X-GLM-Compatibility", notice)
             print(f"normalizer: compatibility {notice}", file=sys.stderr, flush=True)
+
+    def diagnostic(self, event, **details):
+        if self.adapter is not None and self.adapter.fields:
+            record = {"request_id": self.request_id, "attempt": self.adapter.retries + 1, **details}
+            print(f"normalizer: {event} {json.dumps(record)}", file=sys.stderr, flush=True)
+
+    def log_normalized(self, body):
+        if self.adapter is None or not self.adapter.fields:
+            return
+        sizes = [{"key_bytes": len(key.encode("utf-8")), "value_bytes": len(value.encode("utf-8")),
+                  "adapter_owned": key in self.adapter.metadata_keys}
+                 for key, value in self.adapter.payload["metadata"].items()]
+        self.diagnostic(
+            "normalized", body_bytes=len(body), preserved=len(self.adapter.fields),
+            context=sum(field["handling"] != "metadata_only" for field in self.adapter.fields),
+            metadata_entries=len(sizes),
+            metadata_bytes=sum(item["key_bytes"] + item["value_bytes"] for item in sizes),
+            metadata_sizes=sizes,
+        )
 
     def read_exact(self, size):
         data = self.rfile.read(size)
@@ -293,6 +348,7 @@ class Handler(BaseHTTPRequestHandler):
     def proxy(self):
         self.close_connection = True
         self.adapter = None
+        self.request_id = self.headers.get("X-Request-ID", "")[:128] or uuid.uuid4().hex
         upstream = http.client.HTTPConnection(*UPSTREAM, timeout=600)
         response_started = False
         try:
@@ -306,6 +362,7 @@ class Handler(BaseHTTPRequestHandler):
             body = self.normalize(body)
             original = body
             while True:
+                self.log_normalized(body)
                 upstream.putrequest(self.command, self.path, skip_host=True, skip_accept_encoding=True)
                 for name, value in end_to_end(self.headers):
                     upstream.putheader(name, value)
@@ -313,6 +370,7 @@ class Handler(BaseHTTPRequestHandler):
                 upstream.putheader("Connection", "close")
                 upstream.endheaders(body)
                 response = upstream.getresponse()
+                self.diagnostic("upstream", status=response.status)
                 prefix = b""
                 if (self.adapter is not None and response.status == 400
                         and self.adapter.retries < MAX_COMPAT_RETRIES):
