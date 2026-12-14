@@ -2,7 +2,8 @@
 # folder with `docker compose --env-file gateway.env`. setup.sh writes gateway.env
 # (GLM_DIR, GLM_LOG_DIR, GLM_UID, GLM_GID, GLM_ADM_GID, GLM_TAILSCALE_IP,
 # GLM_TAILSCALE_NAME) and pulls these images. With --with-vanta it also sets GLM_VANTA=1,
-# VANTA_TOKEN_FILE and VANTA_LOG_DIR.
+# VANTA_TOKEN_FILE and VANTA_LOG_DIR. With --vision it sets VISION_URL, VISION_MODEL and
+# VISION_KEY_FILE for an optional vision model that describes chat images (docs/vision.md).
 # All containers use the host network and run as the installation owner. Only Traefik
 # listens beyond loopback, and only on the Tailscale address; nothing listens on the LAN.
 #   :8000  Traefik (Tailscale address and loopback)   :8001  llama-server (glm53.service)
@@ -54,8 +55,13 @@ services:
     user: "${GLM_UID}:${GLM_GID}"
     read_only: true
     command: ["python3", "-u", "/app/request-normalizer.py"]
+    # Optional vision model that describes chat images; empty values turn images into notes.
+    environment:
+      VISION_URL: ${VISION_URL:-}
+      VISION_MODEL: ${VISION_MODEL:-}
     volumes:
       - ./request-normalizer.py:/app/request-normalizer.py:ro
+      - ${VISION_KEY_FILE:-/dev/null}:/run/secrets/vision-api-key:ro
     mem_limit: 256m
     depends_on: [semantic-router]
     restart: unless-stopped

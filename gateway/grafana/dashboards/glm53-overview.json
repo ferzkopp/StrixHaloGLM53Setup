@@ -689,6 +689,21 @@
           {
             "matcher": {
               "id": "byName",
+              "options": "vision"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "purple"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
               "options": "hard-max-effort"
             },
             "properties": [
@@ -763,7 +778,7 @@
       },
       "gridPos": {
         "h": 4,
-        "w": 6,
+        "w": 5,
         "x": 0,
         "y": 22
       },
@@ -797,7 +812,7 @@
     {
       "type": "stat",
       "title": "Effort mix",
-      "description": "Share of routed requests per GLM reasoning effort (low, high, max) in the time range. easy requests run at low, medium at high and hard at max.",
+      "description": "Share of routed requests per GLM reasoning effort in the time range: easy requests run at low, medium at high and hard at max. \"vision\" counts requests the router sent to a vision model, before images became descriptions.",
       "datasource": {
         "type": "loki",
         "uid": "loki"
@@ -809,7 +824,7 @@
             "type": "loki",
             "uid": "loki"
           },
-          "expr": "sum by (reasoning_effort) (count_over_time({unit=\"glm53-gateway.service\", container=\"semantic-router\"} |= \"\\\"msg\\\":\\\"routing_decision\\\"\" | json reasoning_effort [$__range])) / on() group_left sum(count_over_time({unit=\"glm53-gateway.service\", container=\"semantic-router\"} |= \"\\\"msg\\\":\\\"routing_decision\\\"\" [$__range]))",
+          "expr": "sum by (reasoning_effort) (count_over_time({unit=\"glm53-gateway.service\", container=\"semantic-router\"} |= \"\\\"msg\\\":\\\"routing_decision\\\"\" | json reasoning_effort | label_format reasoning_effort=`{{ or .reasoning_effort \"vision\" }}` [$__range])) / on() group_left sum(count_over_time({unit=\"glm53-gateway.service\", container=\"semantic-router\"} |= \"\\\"msg\\\":\\\"routing_decision\\\"\" [$__range]))",
           "queryType": "instant"
         }
       ],
@@ -876,6 +891,21 @@
                 }
               }
             ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "vision"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "purple"
+                }
+              }
+            ]
           }
         ]
       },
@@ -894,8 +924,8 @@
       },
       "gridPos": {
         "h": 4,
-        "w": 6,
-        "x": 6,
+        "w": 5,
+        "x": 5,
         "y": 22
       },
       "id": 31,
@@ -1015,8 +1045,8 @@
       },
       "gridPos": {
         "h": 4,
-        "w": 6,
-        "x": 12,
+        "w": 5,
+        "x": 10,
         "y": 22
       },
       "id": 32
@@ -1127,11 +1157,174 @@
       },
       "gridPos": {
         "h": 4,
-        "w": 6,
-        "x": 18,
+        "w": 5,
+        "x": 15,
         "y": 22
       },
       "id": 33
+    },
+    {
+      "type": "stat",
+      "title": "Image descriptions",
+      "datasource": {
+        "type": "loki",
+        "uid": "loki"
+      },
+      "description": "Chat images the request normalizer replaced with text for GLM: newly described by the vision model, reused from its cache (an image already seen in the conversation), or unavailable (no vision model, an error, or an unsupported image), plus the average time for a new description. See docs/vision.md.",
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "queryType": "instant",
+          "expr": "sum by (source) (count_over_time({unit=\"glm53-gateway.service\", container=\"request-normalizer\"} |= \"normalizer: image \" | regexp \"normalizer: image (?P<record>.*)\" | line_format \"{{.record}}\" | json source [$__range]))"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "queryType": "instant",
+          "expr": "avg(avg_over_time({unit=\"glm53-gateway.service\", container=\"request-normalizer\"} |= \"normalizer: image \" | regexp \"normalizer: image (?P<record>.*)\" | line_format \"{{.record}}\" | json source, duration_ms | source=\"described\" | unwrap duration_ms | __error__=\"\" [$__range]))"
+        }
+      ],
+      "transformations": [
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {
+              "Time": true
+            }
+          }
+        },
+        {
+          "id": "rowsToFields",
+          "options": {
+            "mappings": [
+              {
+                "fieldName": "source",
+                "handlerKey": "field.name"
+              },
+              {
+                "fieldName": "Value #A",
+                "handlerKey": "field.value"
+              }
+            ]
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 0,
+          "noValue": "0",
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "described"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "purple"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "cached"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "blue"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "unavailable"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "red"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Value #B"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "avg describe"
+              },
+              {
+                "id": "unit",
+                "value": "ms"
+              },
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "text"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "none",
+        "textMode": "auto",
+        "justifyMode": "auto"
+      },
+      "id": 39,
+      "gridPos": {
+        "h": 4,
+        "w": 4,
+        "x": 20,
+        "y": 22
+      }
     },
     {
       "type": "timeseries",
@@ -1170,6 +1363,21 @@
           "decimals": 0
         },
         "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "vision"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "purple"
+                }
+              }
+            ]
+          },
           {
             "matcher": {
               "id": "byName",
@@ -1407,6 +1615,21 @@
           }
         },
         "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "vision"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "purple"
+                }
+              }
+            ]
+          },
           {
             "matcher": {
               "id": "byName",
@@ -1770,21 +1993,25 @@
                   {
                     "type": "value",
                     "options": {
+                      "vision": {
+                        "color": "purple",
+                        "index": 0
+                      },
                       "hard-max-effort": {
                         "color": "red",
-                        "index": 0
+                        "index": 1
                       },
                       "medium-high-effort": {
                         "color": "orange",
-                        "index": 1
+                        "index": 2
                       },
                       "hard-high-effort": {
                         "color": "yellow",
-                        "index": 2
+                        "index": 3
                       },
                       "default-low-effort": {
                         "color": "green",
-                        "index": 3
+                        "index": 4
                       }
                     }
                   }

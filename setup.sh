@@ -15,8 +15,11 @@
 # --with-vanta routes /mcp and /vanta/ to a VantaMCPd HTTP daemon that is already running
 # on this host; the gateway adds its HTTP token to /mcp requests, and Grafana shows its
 # audit log (--vanta-logs DIR if not found in Vanta's configuration).
+# --vision URL has a vision model (such as VantaMCPd's vision-inference module) describe
+# chat images for GLM; its key is <install dir>/vision-api-key unless --vision-key FILE.
 # Usage: ./setup.sh [--dir DIR] [--log-dir DIR]
 #                   [--with-vanta [--vanta-token FILE] [--vanta-logs DIR]]
+#                   [--vision URL [--vision-model ID] [--vision-key FILE]]
 #        ./setup.sh --check                      read-only host prerequisite check
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")" && pwd)
@@ -35,7 +38,7 @@ PRIVATE_RANGES=(10.0.0.0/8 172.16.0.0/12 192.168.0.0/16)
 if [ -d /data ]; then DEFAULT_DIR=/data/glm53; else DEFAULT_DIR=$ROOT; fi
 
 fail() { echo "Setup failed: $*" >&2; exit 1; }
-usage() { fail "Usage: $0 [--dir DIR] [--log-dir DIR] [--with-vanta [--vanta-token FILE] [--vanta-logs DIR]] | --check"; }
+usage() { fail "Usage: $0 [--dir DIR] [--log-dir DIR] [--with-vanta [--vanta-token FILE] [--vanta-logs DIR]] [--vision URL [--vision-model ID] [--vision-key FILE]] | --check"; }
 
 check_hardware() {
   [ "$(uname -m)" = x86_64 ] || fail "An x86_64 Strix Halo host is required."
@@ -235,10 +238,22 @@ set_listen_host() {
 }
 
 configure_gateway() {
-  local vanta_token= vanta_logs= adm_gid
+  local vanta_token= vanta_logs= vision_key= adm_gid
   if [ "$VANTA" = 1 ]; then
     vanta_token=$VANTA_TOKEN
     vanta_logs=$VANTA_LOGS
+  fi
+  # Optional vision model (docs/vision.md): the request normalizer has it describe images.
+  if [ -n "$VISION_URL" ]; then
+    vision_key=$(realpath -m -- "${VISION_KEY:-$TARGET/vision-api-key}")
+    [[ "$vision_key" =~ ^/[A-Za-z0-9_./-]+$ ]] ||
+      fail "Use a vision key path without spaces or special characters (got '$vision_key')."
+    [ -s "$vision_key" ] && [ "$(stat -c %U "$vision_key")" = "$(id -un)" ] &&
+      [ $((8#$(stat -c %a "$vision_key") & 077)) = 0 ] ||
+      fail "--vision needs the vision model's key in $vision_key, owned by $(id -un) with mode 0600 (see docs/vision.md)."
+    curl -fsS -o /dev/null --max-time 5 "${VISION_URL%/v1}/health" ||
+      echo "WARNING: the vision model at $VISION_URL is not answering; images become notes until it does." >&2
+    echo "Vision model: $VISION_MODEL at $VISION_URL describes chat images (key $vision_key)."
   fi
   # Ubuntu grants the adm group read access to the journal; Alloy runs with it.
   adm_gid=$(getent group adm | cut -d: -f3)
@@ -253,6 +268,9 @@ GLM_TAILSCALE_NAME=$TAILSCALE_NAME
 GLM_VANTA=$VANTA
 VANTA_TOKEN_FILE=$vanta_token
 VANTA_LOG_DIR=$vanta_logs
+VISION_URL=$VISION_URL
+VISION_MODEL=$VISION_MODEL
+VISION_KEY_FILE=$vision_key
 EOF
   echo "Pulling the pinned gateway images (Traefik, vLLM Semantic Router, OpenTelemetry Collector," \
     "Python, Grafana, Prometheus, Loki, Alloy, node_exporter)."
@@ -274,6 +292,9 @@ TARGET=
 VANTA=0
 VANTA_TOKEN=$HOME/.config/vanta/http-token
 VANTA_LOGS=
+VISION_URL=
+VISION_MODEL=qwen3.5-9b-q8_0
+VISION_KEY=
 LOG_DIR=
 TAILSCALE_IP=
 TAILSCALE_NAME=
@@ -310,6 +331,22 @@ while [ $# -gt 0 ]; do
       [ $# -ge 2 ] && [ -n "$2" ] || usage
       VANTA=1
       VANTA_LOGS=$2
+      shift 2
+      ;;
+    --vision)
+      [ $# -ge 2 ] && [[ "$2" =~ ^http://[A-Za-z0-9.-]+(:[0-9]+)?/v1$ ]] ||
+        fail "--vision needs the vision model's base URL, such as http://192.168.42.18:8100/v1."
+      VISION_URL=$2
+      shift 2
+      ;;
+    --vision-model)
+      [ $# -ge 2 ] && [[ "$2" =~ ^[A-Za-z0-9._:/-]+$ ]] || usage
+      VISION_MODEL=$2
+      shift 2
+      ;;
+    --vision-key)
+      [ $# -ge 2 ] && [ -n "$2" ] || usage
+      VISION_KEY=$(realpath -m -- "${2/#\~/$HOME}")
       shift 2
       ;;
     *) usage ;;

@@ -29,6 +29,10 @@ start. It rates the request easy, medium or hard, and the recipe in
 | `medium-high-effort` | complexity signal says `medium` (most coding-agent tasks) | `high` |
 | `default-low-effort` | `easy`, or no verdict | `low` |
 
+GLM has no image input. With an optional [vision model](vision.md), the normalizer
+replaces every image with a cached text description before routing, so requests with
+images are routed and answered by GLM like any other; without one, images become notes.
+
 - Clients keep using model `glm-5.3-flash`; the listener routes every model name through
   the recipe (`vllm-sr/auto`). The decision overrides any effort the client sends.
 - The complexity signal scores only the last user message. Coding agents add their own
@@ -51,14 +55,15 @@ start. It rates the request easy, medium or hard, and the recipe in
   context. Known assistant reasoning maps to `reasoning_content`. Future unknown
   fields are adapted only after an explicit router schema rejection; successful
   responses remain streamed. See [Follow-up compatibility](vscode-copilot.md#follow-up-compatibility).
+  Images become text descriptions or notes ([Vision model](vision.md)).
   Original and adapted requests are limited to 16 MiB; malformed chat JSON returns 400,
   oversized bodies 413, and encoded chat bodies 415. Other API bodies are unchanged.
   `/direct/v1` and `/health` bypass the normalizer. Traefik's tap
   remains ahead of normalization on both API paths; the archive uses its existing
   GenAI message representation of the original exchange and routing decision.
 - `gateway/router/config.yaml` includes commented placeholders for other model
-  servers (such as vision on another GPU) and an image-input decision. The router
-  reloads edits; listener changes require `sudo -A systemctl restart glm53-gateway`.
+  servers and an image-input decision; images themselves need no route (see
+  [Vision model](vision.md)). The router reloads edits; listener changes require `sudo -A systemctl restart glm53-gateway`.
   Setup preserves an edited copy.
 
 ## Chat archive and telemetry

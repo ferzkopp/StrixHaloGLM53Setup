@@ -50,8 +50,10 @@ providers:
       capabilities: [chat, reasoning, tools, long-context]
       modalities: {input: [text], output: [text]}
 
-    # Placeholders for additional model servers (for example an NVIDIA A4000 for
-    # vision). Uncomment, set the endpoint, and add a decision below that uses them.
+    # Placeholders for additional model servers. Uncomment, set the endpoint, and add a
+    # decision below that uses them. Images need no route: the request normalizer has a
+    # vision model describe them for GLM before routing (docs/vision.md), so an
+    # image_input decision only matters for requests that bypass the normalizer.
     # - name: vision-a4000
     #   provider_model_id: qwen3-vl-8b
     #   api_format: chat_completions

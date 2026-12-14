@@ -85,6 +85,9 @@ Options:
   and `/vanta/` to a [VantaMCPd](https://github.com/ferzkopp/VantaMCPd) HTTP daemon
   already running on this host, and ship its audit log to Grafana; see
   [VantaMCPd](vanta.md).
+- `--vision URL [--vision-model ID] [--vision-key FILE]` (off by default): have a vision
+  model, such as VantaMCPd's vision-inference module, describe chat images for GLM; see
+  [Vision model](vision.md).
 - `--log-dir DIR`: log directory (default: `/data/logs` if `/data` exists,
   otherwise `logs/` in the install directory).
 

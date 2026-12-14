@@ -1,10 +1,20 @@
 #!/usr/bin/env python3
-"""Loss-preserving chat compatibility adapter in front of the semantic router."""
+"""Loss-preserving chat compatibility adapter in front of the semantic router.
+
+GLM-5.3 has no image input, so chat images become text: an optional vision model
+(VISION_URL, VISION_MODEL, key in VISION_KEY_FILE) describes each image once, and the
+description replaces it in this and later requests of the conversation.
+"""
+import hashlib
 import http.client
 import json
+import os
 import re
 import sys
+import threading
+import time
 import uuid
+from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 
@@ -37,6 +47,27 @@ HOP_HEADERS = {
     "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
     "te", "trailer", "transfer-encoding", "upgrade", "proxy-connection",
 }
+IMAGE_PART_TYPES = {"image_url", "input_image"}
+IMAGE_DATA_URL = re.compile(r"data:image/(png|jpeg|jpg|webp);base64,[A-Za-z0-9+/=\s]+")
+VISION_URL = os.environ.get("VISION_URL", "").rstrip("/")
+VISION_MODEL = os.environ.get("VISION_MODEL", "")
+VISION_KEY_FILE = os.environ.get("VISION_KEY_FILE", "/run/secrets/vision-api-key")
+VISION_TIMEOUT = 120
+VISION_MAX_TOKENS = 2048
+# New descriptions per request; cached images do not count.
+MAX_NEW_DESCRIPTIONS = 8
+DESCRIPTION_CACHE_ENTRIES = 512
+FAILURE_RETRY_SECONDS = 60
+DESCRIBE_PROMPT = (
+    "Describe this image for an assistant that cannot see it. Start with one sentence saying what "
+    "it is. Then report its content in detail: transcribe the readable text (titles, file and folder "
+    "names, code, messages, numbers and values) in reading order, and describe the layout and anything "
+    "highlighted, selected or in an error state. For charts and diagrams, give the axes, labels and "
+    "values. Skip purely decorative icons and never repeat yourself. If text is too small to read, say "
+    "so instead of guessing."
+)
+# Qwen3.5's recommended non-thinking sampling; greedy decoding loops on dense screenshots.
+DESCRIBE_SAMPLING = {"temperature": 0.7, "top_p": 0.8, "top_k": 20, "presence_penalty": 1.5}
 
 
 class RequestError(Exception):
@@ -62,12 +93,131 @@ def visible_value(value):
     return value
 
 
+def collapse_repeats(text, keep=3):
+    """Drop a looping description's repeats; only used when it hit the length limit."""
+    lines = [line.strip() for line in text.splitlines() if line.strip() and line.strip() != "```"]
+    if len(lines) < 20 or len(set(lines)) > len(lines) / 2:
+        return text
+    counts, kept, removed = {}, [], 0
+    for line in text.splitlines():
+        key = line.strip()
+        if key and key != "```":
+            counts[key] = counts.get(key, 0) + 1
+            if counts[key] > keep:
+                removed += 1
+                continue
+        kept.append(line)
+    text = re.sub(r"(?:```\s*\n\s*```\s*\n?)+", "", "\n".join(kept))
+    return re.sub(r"\n{3,}", "\n\n", text).strip() + f"\n[{removed} repeated lines removed.]"
+
+
+class ImageDescriber:
+    """Describes chat images with the vision model, once per image (keyed by SHA-256)."""
+
+    def __init__(self):
+        self.cache = OrderedDict()
+        self.failures = {}
+        self.inflight = {}
+        self.lock = threading.Lock()
+
+    @staticmethod
+    def key():
+        if not VISION_URL or not VISION_MODEL:
+            return None
+        try:
+            with open(VISION_KEY_FILE, encoding="utf-8") as handle:
+                return handle.read().strip() or None
+        except OSError:
+            return None
+
+    def recent_failure(self, digest):
+        failed = self.failures.get(digest)
+        if failed and time.monotonic() - failed[0] < FAILURE_RETRY_SECONDS:
+            return failed[1]
+        return None
+
+    def describe(self, url, digest, allow_new=True):
+        """Return (description or None, source, reason)."""
+        with self.lock:
+            if digest in self.cache:
+                self.cache.move_to_end(digest)
+                return self.cache[digest], "cached", None
+            failed = self.recent_failure(digest)
+            if failed:
+                return None, "unavailable", failed
+            if not allow_new:
+                return None, "unavailable", f"more than {MAX_NEW_DESCRIPTIONS} new images in one request"
+            gate = self.inflight.setdefault(digest, threading.Lock())
+        with gate:
+            with self.lock:
+                if digest in self.cache:
+                    return self.cache[digest], "cached", None
+                failed = self.recent_failure(digest)
+                if failed:
+                    return None, "unavailable", failed
+            try:
+                text = self.request(url)
+            except (OSError, http.client.HTTPException, ValueError) as error:
+                reason = str(error)[:200] or type(error).__name__
+                with self.lock:
+                    self.failures[digest] = (time.monotonic(), reason)
+                    self.inflight.pop(digest, None)
+                return None, "unavailable", reason
+            with self.lock:
+                self.cache[digest] = text
+                self.failures.pop(digest, None)
+                self.inflight.pop(digest, None)
+                while len(self.cache) > DESCRIPTION_CACHE_ENTRIES:
+                    self.cache.popitem(last=False)
+            return text, "described", None
+
+    def request(self, url):
+        key = self.key()
+        if key is None:
+            raise ValueError("no vision model is configured")
+        target = urlsplit(VISION_URL)
+        connection = http.client.HTTPConnection(target.hostname, target.port or 80, timeout=VISION_TIMEOUT)
+        try:
+            body = json.dumps({
+                "model": VISION_MODEL, "stream": False, **DESCRIBE_SAMPLING,
+                "max_tokens": VISION_MAX_TOKENS,
+                "chat_template_kwargs": {"enable_thinking": False},
+                "messages": [
+                    {"role": "system", "content": DESCRIBE_PROMPT},
+                    {"role": "user", "content": [
+                        {"type": "image_url", "image_url": {"url": url}},
+                        {"type": "text", "text": "Describe this image."}]},
+                ],
+            }).encode()
+            connection.request("POST", target.path + "/chat/completions", body=body, headers={
+                "Content-Type": "application/json", "Authorization": f"Bearer {key}"})
+            response = connection.getresponse()
+            data = response.read(MAX_BODY + 1)
+            if response.status != 200:
+                raise ValueError(f"vision model returned HTTP {response.status}")
+            choice = json.loads(data)["choices"][0]
+            text = (choice.get("message") or {}).get("content")
+            if not isinstance(text, str) or not text.strip():
+                raise ValueError("vision model returned no description")
+            if choice.get("finish_reason") == "length":
+                text = collapse_repeats(text) + "\n[Description cut at the length limit.]"
+            return text.strip()
+        except (KeyError, IndexError, TypeError) as error:
+            raise ValueError("malformed vision model response") from error
+        finally:
+            connection.close()
+
+
+DESCRIBER = ImageDescriber()
+
+
 class CompatibilityAdapter:
     def __init__(self, payload):
         self.payload = payload
         self.fields = []
         self.retries = 0
         self.metadata_keys = []
+        self.images = 0
 
     def context_message(self, path):
         messages = self.payload.get("messages")
@@ -125,6 +275,49 @@ class CompatibilityAdapter:
                     value = message.pop(field)
                     self.preserve(["messages", index, field], value,
                                   field in REASONING_FIELDS and message.get("role") == "assistant", seen)
+
+    def describe_images(self, describer, log=None):
+        """Replace every image part with a text description; GLM has no image input."""
+        if not isinstance(self.payload, dict) or not isinstance(self.payload.get("messages"), list):
+            return
+        new = 0
+        for index, message in enumerate(self.payload["messages"]):
+            content = message.get("content") if isinstance(message, dict) else None
+            if not isinstance(content, list):
+                continue
+            for position, part in enumerate(content):
+                if not isinstance(part, dict) or part.get("type") not in IMAGE_PART_TYPES:
+                    continue
+                self.images += 1
+                number = self.images
+                image = part.get("image_url")
+                url = image.get("url") if isinstance(image, dict) else image
+                url = url if isinstance(url, str) else ""
+                digest = hashlib.sha256(url.encode("utf-8", "surrogatepass")).hexdigest()
+                started = time.monotonic()
+                if IMAGE_DATA_URL.fullmatch(url):
+                    text, source, reason = describer.describe(url, digest, new < MAX_NEW_DESCRIPTIONS)
+                    new += source != "cached"
+                else:
+                    text, source = None, "unavailable"
+                    reason = ("remote image URLs are not fetched" if url.startswith(("http://", "https://"))
+                              else "only PNG, JPEG and WebP data URLs are supported")
+                if text is not None:
+                    replacement = (f"[Image {number}: this model cannot see images, so the vision model "
+                                   f"{VISION_MODEL} described it.]\n{text}\n[End of image {number}.]")
+                else:
+                    replacement = (f"[Image {number}: this message contained an image that this model cannot "
+                                   f"see, and it could not be described ({reason}). If the request depends on "
+                                   f"it, say so.]")
+                content[position] = {"type": "text", "text": replacement}
+                value = {"type": part["type"], "sha256": digest, "bytes": len(url)}
+                if isinstance(image, dict) and isinstance(image.get("detail"), str):
+                    value["detail"] = image["detail"][:32]
+                self.fields.append({"path": ["messages", index, "content", position], "value": value,
+                                    "handling": "image_description" if text is not None else "image_unavailable"})
+                if log is not None:
+                    log(number=number, sha256=digest[:16], bytes=len(url), source=source,
+                        duration_ms=round((time.monotonic() - started) * 1000), reason=reason)
 
     def adapt_rejection(self, error_body):
         try:
@@ -232,7 +425,8 @@ class CompatibilityAdapter:
 
     def notice(self):
         context = sum(field["handling"] != "metadata_only" for field in self.fields)
-        return f"adapted; preserved={len(self.fields)}; context={context}; retries={self.retries}"
+        notice = f"adapted; preserved={len(self.fields)}; context={context}; retries={self.retries}"
+        return notice + f"; images={self.images}" if self.images else notice
 
 
 def end_to_end(headers):
@@ -343,7 +537,13 @@ class Handler(BaseHTTPRequestHandler):
             raise RequestError(400, "Malformed chat JSON") from None
         self.adapter = CompatibilityAdapter(payload)
         self.adapter.normalize_known()
+        self.adapter.describe_images(DESCRIBER, self.log_image)
         return self.adapter.encode(body)
+
+    def log_image(self, **details):
+        # Size and hash only: never image data or descriptions.
+        print(f"normalizer: image {json.dumps({'request_id': self.request_id, **details})}",
+              file=sys.stderr, flush=True)
 
     def proxy(self):
         self.close_connection = True

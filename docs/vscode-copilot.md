@@ -19,7 +19,8 @@ Example GLM-5.3-Flash run generating a notes app in VS Code Copilot agent mode:
      `tailnet`; the gateway replaces it with the model key.
    - **Model ID:** `glm-5.3-flash` (also accepted by the routed endpoint)
    - **Tool calling:** on, because agent mode needs it. llama-server supports tools with `--jinja`.
-   - **Vision:** off; no image projector is loaded.
+   - **Vision:** on if the gateway has a [vision model](vision.md), which describes attached
+     images for GLM (GLM itself has no image input); otherwise off.
    - **Context limits:** input plus output must fit the server's `GLM_CTX`
      (262144 by default); see below.
 5. Select **GLM-5.3 Flash** in the chat model picker. To check that requests arrive, run

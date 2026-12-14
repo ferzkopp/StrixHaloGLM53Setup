@@ -1,6 +1,7 @@
 # Secrets (never commit)
 api-key
 grafana-admin-password
+vision-api-key
 install-dir
 bench/copilot-judge/github-token
 bench/judge.env
@@ -34,3 +35,6 @@ logs/
 # Transient
 *.next
 *.partial
+
+# Local VS Code MCP configuration (tailnet host names)
+.vscode/mcp.json

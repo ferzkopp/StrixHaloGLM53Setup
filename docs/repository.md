@@ -12,6 +12,7 @@ and private content out of git:
 | `models/` (95 GB) | `./setup.sh` (or `python3 download-model.py` in the install directory): pinned revision, checks size and SHA256 per shard. |
 | `api-key` | `./setup.sh` generates a fresh model key with mode 0600 in the install directory; only the gateway and backends use it. |
 | `grafana-admin-password` | `./setup.sh` generates it with mode 0600 in the install directory. |
+| `vision-api-key` | Optional: copied from the vision node with VantaMCPd's `cluster_download` (mode 0600) for `./setup.sh --vision`; see [Vision model](vision.md). |
 | `install-dir` | `./setup.sh` records the install directory in the clone for the benchmark scripts. |
 | `gateway/gateway.env`, `gateway/router/`, `gateway/state/` (router model cache, about 1.2 GB; Prometheus, Loki, Grafana and Alloy data) | `./setup.sh` writes the env file and router configuration; the router downloads its model on first start, and the monitoring stack rebuilds its data. |
 | `logs/` and the log directory | Written by the gateway at runtime; contains full prompts and answers. |

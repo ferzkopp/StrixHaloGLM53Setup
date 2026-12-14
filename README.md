@@ -30,6 +30,9 @@ reasoning effort for every request, a chat archive and Grafana monitoring.
   compatibility layer adapts Copilot's request extensions without losing context.
 - **Everything observable.** Grafana dashboards cover the model, GPU, unified memory,
   routing decisions and logs, and an OpenTelemetry archive keeps every chat exchange.
+- **Images too (optional).** A vision model (Qwen3.5-9B) on a spare NVIDIA GPU elsewhere
+  on the LAN, served by VantaMCPd, describes attached screenshots and images, so GLM
+  answers chats with images without losing its tools or context.
 - **Cluster tools over MCP (optional).** [VantaMCPd](https://github.com/ferzkopp/VantaMCPd)
   lets the agent manage LAN nodes over SSH and run modules on spare hardware (sandboxed
   Python, OCR, browser retrieval, text tools and more), served next to the model by the
@@ -46,9 +49,10 @@ flowchart TB
     lan["LAN clients"]
     traefik["Traefik :8000<br/>Tailscale IP + 127.0.0.1 only<br/>Tailnet/localhost allowlist"]
     injector["Key injector :8093<br/>Model key, Vanta token"]
-    normalizer["Request normalizer :8091<br/>Copilot compatibility"]
+    normalizer["Request normalizer :8091<br/>Copilot compatibility<br/>Image descriptions"]
     router["vLLM Semantic Router :8899<br/>Vela 2.0 0.3B (CPU)<br/>Checks the model key"]
     llama["llama-server :8001<br/>GLM-5.3-Flash UD-IQ2_XXS<br/>ROCm iGPU - 256K - MTP<br/>Checks the model key"]
+    vision["Vision model (optional)<br/>Qwen3.5-9B on a LAN CUDA GPU<br/>VantaMCPd vision-inference, :8100"]
     vanta["VantaMCPd (optional)<br/>:8092 MCP, :7420 dashboard<br/>Checks the Vanta token"]
     nodes["Managed LAN nodes"]
     archiver["Chat archiver :8090"]
@@ -83,6 +87,7 @@ flowchart TB
     alloy -. "Push" .-> loki
     grafana -. "Query" .-> prom
     grafana -. "Query" .-> loki
+    normalizer -->|"Images to describe + vision key"| vision
 
     classDef client fill:#f1f5f9,stroke:#64748b,color:#0f172a
     classDef blocked fill:#fee2e2,stroke:#dc2626,color:#7f1d1d
@@ -96,11 +101,11 @@ flowchart TB
     class lan blocked
     class traefik,normalizer,router api
     class injector key
-    class llama inference
+    class llama,vision inference
     class vanta,nodes mcp
     class archiver,otel,logs telemetry
     class grafana,prom,loki,alloy,exporters monitoring
-    linkStyle 0,1,2,3,4,5,6 stroke:#2563eb,stroke-width:2px
+    linkStyle 0,1,2,3,4,5,6,23 stroke:#2563eb,stroke-width:2px
     linkStyle 7 stroke:#ea580c,stroke-width:1.5px
     linkStyle 8 stroke:#ca8a04,stroke-width:1.5px
     linkStyle 9 stroke:#dc2626,stroke-width:1.5px
@@ -118,7 +123,9 @@ answer only the gateway. Of the monitoring stack, only Grafana is published. All
 components run on the Strix Halo: Traefik, the key injector, normalizer, router,
 archiver, collector and monitoring stack in Docker (`glm53-gateway`), llama-server as
 `glm53.service`, and VantaMCPd as its own service, which reaches the nodes it manages
-over SSH.
+over SSH. The optional vision model runs on one of those nodes, an NVIDIA GPU on the LAN
+that accepts only the Strix Halo's address and the vision key; the normalizer has it
+describe chat images, because GLM reads text only.
 
 
 ## Quickstart
@@ -217,6 +224,7 @@ model, 16 GB-class models, gpt-oss-120b and frontier models.
 | [Security model](docs/security.md) | Tailnet boundary, listeners, keys, firewall, access without Tailscale |
 | [API](docs/api.md) | Endpoints, model ID, `reasoning_effort`, a local test |
 | [GitHub Copilot in VS Code](docs/vscode-copilot.md) | Custom endpoint setup, context limits, follow-up compatibility |
+| [Vision model](docs/vision.md) | Optional: a VantaMCPd vision-inference model on a CUDA GPU describes chat images for GLM |
 | [VantaMCPd](docs/vanta.md) | Optional cluster tools over MCP: why, modules, example prompts, setup, access, token rotation |
 | [Monitoring](docs/monitoring.md) | Grafana, Prometheus and Loki: dashboards, retention, access, log queries |
 | [Benchmarks](docs/benchmarks.md) | Running the suite, judge setup, full results and sources |

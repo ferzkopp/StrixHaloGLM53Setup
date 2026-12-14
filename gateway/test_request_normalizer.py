@@ -6,6 +6,7 @@ import io
 import json
 import queue
 import socket
+import tempfile
 import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -161,6 +162,25 @@ class StrictRouter(BaseHTTPRequestHandler):
     def unknown_body(path):
         return json.dumps({"error": {"type": "invalid_request_error",
                                      "code": "unknown_parameter", "param": path}}).encode()
+
+
+
+class FakeVision(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt, *args):
+        pass
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
+        self.server.calls.append((self.path, self.headers.get("Authorization"), body))
+        status, reply = self.server.reply
+        data = json.dumps(reply).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
 
 
 class NormalizerTests(unittest.TestCase):
@@ -493,6 +513,114 @@ class NormalizerTests(unittest.TestCase):
         forwarded = json.loads(self.router.requests.get(timeout=1)[3])
         self.assertEqual(forwarded["messages"][0], {"role": "system", "content": "System instructions."})
         self.assertIn("Client data.", forwarded["messages"][1]["content"])
+
+    PNG = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+
+    def vision(self, status=200, reply=None, configured=True):
+        server = ThreadingHTTPServer(("127.0.0.1", 0), FakeVision)
+        server.calls = []
+        server.reply = (status, reply if reply is not None else {
+            "choices": [{"message": {"content": "A red square labelled OK."}, "finish_reason": "stop"}]})
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        key = Path(directory.name, "vision-api-key")
+        key.write_text("vision-secret\n")
+        url = f"http://127.0.0.1:{server.server_address[1]}/v1" if configured else ""
+        for name, value in (("VISION_URL", url), ("VISION_MODEL", "vision-test"),
+                            ("VISION_KEY_FILE", str(key)), ("DESCRIBER", normalizer.ImageDescriber())):
+            patcher = patch.object(normalizer, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        return server
+
+    def image_chat(self, *urls, text="What is wrong here?"):
+        return json.dumps({"model": "glm-5.3-flash", "messages": [
+            {"role": "user", "content": [{"type": "text", "text": text}] + [
+                {"type": "image_url", "image_url": {"url": url, "detail": "high"}} for url in urls]},
+        ]}).encode()
+
+    def forwarded(self):
+        return json.loads(self.router.requests.get(timeout=1)[3])
+
+    def test_images_become_cached_descriptions_before_routing(self):
+        vision = self.vision()
+        for attempt in range(2):
+            with patch.object(normalizer.sys, "stderr", new_callable=io.StringIO) as log:
+                status, headers, _ = self.request(body=self.image_chat(self.PNG))
+            self.assertEqual(status, 200)
+            self.assertIn("images=1", headers["X-GLM-Compatibility"])
+            forwarded = self.forwarded()
+            parts = forwarded["messages"][0]["content"]
+            self.assertEqual([part["type"] for part in parts], ["text", "text"])
+            self.assertIn("vision model vision-test described it", parts[1]["text"])
+            self.assertIn("A red square labelled OK.", parts[1]["text"])
+            self.assertNotIn("image_url", json.dumps(forwarded["messages"]))
+            field, = json.loads(forwarded["metadata"]["compatibility_adapter"])["fields"]
+            self.assertEqual(field["path"], ["messages", 0, "content", 1])
+            self.assertEqual(field["handling"], "image_description")
+            self.assertEqual(field["value"]["detail"], "high")
+            self.assertEqual(len(field["value"]["sha256"]), 64)
+            record = json.loads(log.getvalue().split("normalizer: image ", 1)[1].splitlines()[0])
+            self.assertEqual(record["source"], "described" if attempt == 0 else "cached")
+            self.assertNotIn("red square", log.getvalue())
+            self.assertNotIn("iVBOR", log.getvalue())
+        self.assertEqual(len(vision.calls), 1)
+        path, authorization, body = vision.calls[0]
+        self.assertEqual((path, authorization), ("/v1/chat/completions", "Bearer vision-secret"))
+        self.assertEqual(body["model"], "vision-test")
+        self.assertEqual(body["messages"][1]["content"][0]["image_url"]["url"], self.PNG)
+
+    def test_unavailable_images_become_notes_instead_of_errors(self):
+        cases = [
+            ("not configured", dict(configured=False), self.PNG, "no vision model is configured", 0),
+            ("vision error", dict(status=500, reply={"error": "boom"}), self.PNG, "HTTP 500", 1),
+            ("remote URL", {}, "https://example.com/a.png", "remote image URLs are not fetched", 0),
+            ("other format", {}, "data:image/svg+xml;base64,PHN2Zz4=", "only PNG, JPEG and WebP", 0),
+        ]
+        for name, options, url, reason, calls in cases:
+            with self.subTest(name):
+                vision = self.vision(**options)
+                for _ in range(2):
+                    status, headers, _ = self.request(body=self.image_chat(url))
+                    self.assertEqual(status, 200)
+                    forwarded = self.forwarded()
+                    note = forwarded["messages"][0]["content"][1]["text"]
+                    self.assertIn("could not be described", note)
+                    self.assertIn(reason, note)
+                    self.assertNotIn("image_url", json.dumps(forwarded["messages"]))
+                    field, = json.loads(forwarded["metadata"]["compatibility_adapter"])["fields"]
+                    self.assertEqual(field["handling"], "image_unavailable")
+                # A failed description is not retried for FAILURE_RETRY_SECONDS.
+                self.assertEqual(len(vision.calls), calls)
+
+    def test_looping_descriptions_are_collapsed_only_when_cut_off(self):
+        looping = "A toolbar.\n" + "```\n[Icon] [Icon]\n```\n" * 80
+        code = "".join(f"    value_{i} = compute({i})\n" for i in range(25)) + "}\n" * 10
+        for content, finish, repeats in [(looping, "length", 3), (code, "length", 10), (looping, "stop", 80)]:
+            with self.subTest(finish=finish, repeats=repeats):
+                self.vision(reply={"choices": [{"message": {"content": content}, "finish_reason": finish}]})
+                self.request(body=self.image_chat(self.PNG))
+                text = self.forwarded()["messages"][0]["content"][1]["text"]
+                lines = text.splitlines()
+                repeated = lines.count("[Icon] [Icon]") if content is looping else lines.count("}")
+                self.assertEqual(repeated, repeats)
+                self.assertEqual("repeated lines removed" in text, content is looping and finish == "length")
+
+    def test_new_descriptions_per_request_are_bounded(self):
+        vision = self.vision()
+        other = self.PNG[:-4] + "AAAA"
+        with patch.object(normalizer, "MAX_NEW_DESCRIPTIONS", 1):
+            status, _, _ = self.request(body=self.image_chat(self.PNG, other))
+        self.assertEqual(status, 200)
+        parts = self.forwarded()["messages"][0]["content"]
+        self.assertIn("A red square", parts[1]["text"])
+        self.assertIn("more than 1 new images", parts[2]["text"])
+        self.assertEqual(len(vision.calls), 1)
 
     def test_ordinary_chat_is_byte_identical_and_preserves_headers(self):
         body = b'{ "messages": [{"role":"user", "content":"hello"}], "temperature":0.50 }\n'
