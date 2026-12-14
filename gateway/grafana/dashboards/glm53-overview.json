@@ -1,7 +1,7 @@
 {
   "uid": "glm53-overview",
   "title": "GLM-5.3 on Strix Halo",
-  "description": "Model throughput, gateway traffic, unified memory, GPU, host and service logs.",
+  "description": "Model throughput, gateway traffic, semantic routing decisions, unified memory, GPU, host and service logs.",
   "tags": [
     "strix-halo"
   ],
@@ -636,6 +636,1048 @@
     },
     {
       "type": "row",
+      "title": "Semantic router",
+      "collapsed": false,
+      "panels": [],
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 21
+      },
+      "id": 29
+    },
+    {
+      "type": "stat",
+      "title": "Routed requests",
+      "description": "Requests per routing decision in the time range (router `routing_decision` log events).",
+      "datasource": {
+        "type": "loki",
+        "uid": "loki"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "expr": "sum by (decision) (count_over_time({unit=\"glm53-gateway.service\", container=\"semantic-router\"} |= \"\\\"msg\\\":\\\"routing_decision\\\"\" | json decision [$__range]))",
+          "legendFormat": "{{decision}}",
+          "queryType": "instant"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 0,
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "noValue": "0"
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "hard-high-effort"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "orange"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "default-low-effort"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "green"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "none",
+        "textMode": "auto",
+        "justifyMode": "auto"
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 0,
+        "y": 22
+      },
+      "id": 30,
+      "transformations": [
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {
+              "Time": true
+            }
+          }
+        },
+        {
+          "id": "rowsToFields",
+          "options": {
+            "mappings": [
+              {
+                "fieldName": "decision",
+                "handlerKey": "field.name"
+              },
+              {
+                "fieldName": "Value #A",
+                "handlerKey": "field.value"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "type": "stat",
+      "title": "High-effort share",
+      "description": "Share of routed requests that ran GLM at reasoning effort high (decision hard-high-effort).",
+      "datasource": {
+        "type": "loki",
+        "uid": "loki"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "expr": "(sum(count_over_time({unit=\"glm53-gateway.service\", container=\"semantic-router\"} |= \"\\\"msg\\\":\\\"routing_decision\\\"\" | json decision | decision=\"hard-high-effort\" [$__range])) or vector(0)) / sum(count_over_time({unit=\"glm53-gateway.service\", container=\"semantic-router\"} |= \"\\\"msg\\\":\\\"routing_decision\\\"\" [$__range]))",
+          "legendFormat": "high effort",
+          "queryType": "instant"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "decimals": 0,
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "orange",
+                "value": null
+              }
+            ]
+          },
+          "noValue": "0"
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "none",
+        "textMode": "auto",
+        "justifyMode": "auto"
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 6,
+        "y": 22
+      },
+      "id": 31
+    },
+    {
+      "type": "stat",
+      "title": "Routing overhead",
+      "description": "Time the router adds before forwarding (signal evaluation and decision), median and p95. The first request of a user turn runs the Vela classifier on the CPU (about 0.3 s); follow-up requests of the same turn (agent tool calls) reuse its result.",
+      "datasource": {
+        "type": "loki",
+        "uid": "loki"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "expr": "quantile_over_time(0.5, {unit=\"glm53-gateway.service\", container=\"semantic-router\"} |= \"\\\"msg\\\":\\\"routing_decision\\\"\" | json routing_latency_ms | unwrap routing_latency_ms | __error__=\"\" [$__range]) by (container)",
+          "legendFormat": "p50",
+          "queryType": "instant"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "expr": "quantile_over_time(0.95, {unit=\"glm53-gateway.service\", container=\"semantic-router\"} |= \"\\\"msg\\\":\\\"routing_decision\\\"\" | json routing_latency_ms | unwrap routing_latency_ms | __error__=\"\" [$__range]) by (container)",
+          "legendFormat": "p95",
+          "queryType": "instant"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "decimals": 0,
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "blue",
+                "value": null
+              }
+            ]
+          },
+          "noValue": "0"
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Value #A"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "p50"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Value #B"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "p95"
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "none",
+        "textMode": "auto",
+        "justifyMode": "auto"
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 12,
+        "y": 22
+      },
+      "id": 32
+    },
+    {
+      "type": "stat",
+      "title": "Rejected and failed",
+      "description": "Schema rejections: the router refused a request field (protocol_request_rejected); the request normalizer adapts the field and retries, so these are normally not client errors. Failed: routed requests that did not finish with status 200.",
+      "datasource": {
+        "type": "loki",
+        "uid": "loki"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "expr": "sum(count_over_time({unit=\"glm53-gateway.service\", container=\"semantic-router\"} |= \"\\\"msg\\\":\\\"protocol_request_rejected\\\"\" [$__range])) or vector(0)",
+          "legendFormat": "schema rejections",
+          "queryType": "instant"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "expr": "sum(count_over_time({unit=\"glm53-gateway.service\", container=\"semantic-router\"} |= \"\\\"msg\\\":\\\"router_replay_complete\\\"\" | json response_status | response_status!=\"200\" [$__range])) or vector(0)",
+          "legendFormat": "failed",
+          "queryType": "instant"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 0,
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "noValue": "0"
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Value #A"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "schema rejections"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Value #B"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "failed"
+              },
+              {
+                "id": "thresholds",
+                "value": {
+                  "mode": "absolute",
+                  "steps": [
+                    {
+                      "color": "green",
+                      "value": null
+                    },
+                    {
+                      "color": "red",
+                      "value": 1
+                    }
+                  ]
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "none",
+        "textMode": "auto",
+        "justifyMode": "auto"
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 18,
+        "y": 22
+      },
+      "id": 33
+    },
+    {
+      "type": "timeseries",
+      "title": "Routing decisions",
+      "description": "Routed requests per interval, stacked by decision.",
+      "datasource": {
+        "type": "loki",
+        "uid": "loki"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "expr": "sum by (decision) (count_over_time({unit=\"glm53-gateway.service\", container=\"semantic-router\"} |= \"\\\"msg\\\":\\\"routing_decision\\\"\" | json decision [$__interval]))",
+          "legendFormat": "{{decision}}",
+          "queryType": "range"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "drawStyle": "bars",
+            "lineWidth": 1,
+            "fillOpacity": 80,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {
+              "mode": "normal",
+              "group": "A"
+            }
+          },
+          "decimals": 0
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "hard-high-effort"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "orange"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "default-low-effort"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "green"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 0,
+        "y": 26
+      },
+      "interval": "5m",
+      "id": 34
+    },
+    {
+      "type": "timeseries",
+      "title": "Difficulty signal per request",
+      "description": "Vela's complexity confidences (easy, medium, hard) per routed request. The highest one is the matched label; hard selects reasoning effort high, easy and medium select low. Agent tool-call follow-ups reuse the classification of their user turn, so a long agent loop shows one flat level.",
+      "datasource": {
+        "type": "loki",
+        "uid": "loki"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "expr": "avg(avg_over_time({unit=\"glm53-gateway.service\", container=\"semantic-router\"} |= \"\\\"msg\\\":\\\"router_replay_complete\\\"\" | json v=\"signal_confidences[\\\"complexity:difficulty:hard\\\"]\" | unwrap v | __error__=\"\" [$__interval]))",
+          "legendFormat": "hard",
+          "queryType": "range"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "expr": "avg(avg_over_time({unit=\"glm53-gateway.service\", container=\"semantic-router\"} |= \"\\\"msg\\\":\\\"router_replay_complete\\\"\" | json v=\"signal_confidences[\\\"complexity:difficulty:medium\\\"]\" | unwrap v | __error__=\"\" [$__interval]))",
+          "legendFormat": "medium",
+          "queryType": "range"
+        },
+        {
+          "refId": "C",
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "expr": "avg(avg_over_time({unit=\"glm53-gateway.service\", container=\"semantic-router\"} |= \"\\\"msg\\\":\\\"router_replay_complete\\\"\" | json v=\"signal_confidences[\\\"complexity:difficulty:easy\\\"]\" | unwrap v | __error__=\"\" [$__interval]))",
+          "legendFormat": "easy",
+          "queryType": "range"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "custom": {
+            "drawStyle": "points",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "showPoints": "always",
+            "spanNulls": false,
+            "pointSize": 6
+          },
+          "min": 0,
+          "max": 1
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "hard"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "orange"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "medium"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "yellow"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "easy"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "green"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 8,
+        "y": 26
+      },
+      "interval": "1m",
+      "id": 35
+    },
+    {
+      "type": "timeseries",
+      "title": "Request duration by decision",
+      "description": "End-to-end duration of each routed request (router to last streamed token), averaged per interval. Large prompts without a cache hit take minutes regardless of effort.",
+      "datasource": {
+        "type": "loki",
+        "uid": "loki"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "expr": "avg by (decision) (avg_over_time({unit=\"glm53-gateway.service\", container=\"semantic-router\"} |= \"\\\"msg\\\":\\\"router_replay_complete\\\"\" | json decision, duration_ms | unwrap duration_ms | __error__=\"\" [$__interval]))",
+          "legendFormat": "{{decision}}",
+          "queryType": "range"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "custom": {
+            "drawStyle": "points",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "showPoints": "always",
+            "spanNulls": false,
+            "pointSize": 6
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "hard-high-effort"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "orange"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "default-low-effort"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "green"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 16,
+        "y": 26
+      },
+      "interval": "1m",
+      "id": 36
+    },
+    {
+      "type": "table",
+      "title": "Decision summary (time range)",
+      "description": "Per routing decision over the dashboard time range: completed requests, average prompt and cached prompt tokens, average and total generated tokens, duration p50/p95, and the median hard confidence of the difficulty signal.",
+      "datasource": {
+        "type": "loki",
+        "uid": "loki"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "expr": "sum by (decision) (count_over_time({unit=\"glm53-gateway.service\", container=\"semantic-router\"} |= \"\\\"msg\\\":\\\"router_replay_complete\\\"\" | json decision [$__range]))",
+          "queryType": "instant"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "expr": "avg by (decision) (avg_over_time({unit=\"glm53-gateway.service\", container=\"semantic-router\"} |= \"\\\"msg\\\":\\\"router_replay_complete\\\"\" | json decision, prompt_tokens | unwrap prompt_tokens | __error__=\"\" [$__range]))",
+          "queryType": "instant"
+        },
+        {
+          "refId": "C",
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "expr": "avg by (decision) (avg_over_time({unit=\"glm53-gateway.service\", container=\"semantic-router\"} |= \"\\\"msg\\\":\\\"router_replay_complete\\\"\" | json decision, cached_prompt_tokens | unwrap cached_prompt_tokens | __error__=\"\" [$__range]))",
+          "queryType": "instant"
+        },
+        {
+          "refId": "D",
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "expr": "avg by (decision) (avg_over_time({unit=\"glm53-gateway.service\", container=\"semantic-router\"} |= \"\\\"msg\\\":\\\"router_replay_complete\\\"\" | json decision, completion_tokens | unwrap completion_tokens | __error__=\"\" [$__range]))",
+          "queryType": "instant"
+        },
+        {
+          "refId": "E",
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "expr": "sum by (decision) (sum_over_time({unit=\"glm53-gateway.service\", container=\"semantic-router\"} |= \"\\\"msg\\\":\\\"router_replay_complete\\\"\" | json decision, completion_tokens | unwrap completion_tokens | __error__=\"\" [$__range]))",
+          "queryType": "instant"
+        },
+        {
+          "refId": "F",
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "expr": "quantile_over_time(0.5, {unit=\"glm53-gateway.service\", container=\"semantic-router\"} |= \"\\\"msg\\\":\\\"router_replay_complete\\\"\" | json decision, duration_ms | unwrap duration_ms | __error__=\"\" [$__range]) by (decision)",
+          "queryType": "instant"
+        },
+        {
+          "refId": "G",
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "expr": "quantile_over_time(0.95, {unit=\"glm53-gateway.service\", container=\"semantic-router\"} |= \"\\\"msg\\\":\\\"router_replay_complete\\\"\" | json decision, duration_ms | unwrap duration_ms | __error__=\"\" [$__range]) by (decision)",
+          "queryType": "instant"
+        },
+        {
+          "refId": "H",
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "expr": "quantile_over_time(0.5, {unit=\"glm53-gateway.service\", container=\"semantic-router\"} |= \"\\\"msg\\\":\\\"router_replay_complete\\\"\" | json decision, v=\"signal_confidences[\\\"complexity:difficulty:hard\\\"]\" | unwrap v | __error__=\"\" [$__range]) by (decision)",
+          "queryType": "instant"
+        }
+      ],
+      "transformations": [
+        {
+          "id": "labelsToFields",
+          "options": {
+            "mode": "columns"
+          }
+        },
+        {
+          "id": "merge",
+          "options": {}
+        },
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {
+              "Time": true
+            },
+            "indexByName": {
+              "decision": 0,
+              "Value #A": 1,
+              "Value #B": 2,
+              "Value #C": 3,
+              "Value #D": 4,
+              "Value #E": 5,
+              "Value #F": 6,
+              "Value #G": 7,
+              "Value #H": 8
+            },
+            "renameByName": {
+              "decision": "Decision",
+              "Value #A": "Requests",
+              "Value #B": "Prompt avg",
+              "Value #C": "Cached avg",
+              "Value #D": "Generated avg",
+              "Value #E": "Generated total",
+              "Value #F": "Duration p50",
+              "Value #G": "Duration p95",
+              "Value #H": "Hard p50"
+            }
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "align": "auto",
+            "cellOptions": {
+              "type": "auto"
+            }
+          },
+          "decimals": 0
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Requests"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "short"
+              },
+              {
+                "id": "decimals",
+                "value": 0
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Prompt avg"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "short"
+              },
+              {
+                "id": "decimals",
+                "value": 0
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Cached avg"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "short"
+              },
+              {
+                "id": "decimals",
+                "value": 0
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Generated avg"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "short"
+              },
+              {
+                "id": "decimals",
+                "value": 0
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Generated total"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "short"
+              },
+              {
+                "id": "decimals",
+                "value": 0
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Duration p50"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "ms"
+              },
+              {
+                "id": "decimals",
+                "value": 1
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Duration p95"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "ms"
+              },
+              {
+                "id": "decimals",
+                "value": 1
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Hard p50"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "percentunit"
+              },
+              {
+                "id": "decimals",
+                "value": 0
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Decision"
+            },
+            "properties": [
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "type": "color-text"
+                }
+              },
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "value",
+                    "options": {
+                      "hard-high-effort": {
+                        "color": "orange",
+                        "index": 0
+                      },
+                      "default-low-effort": {
+                        "color": "green",
+                        "index": 1
+                      }
+                    }
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm",
+        "footer": {
+          "show": false
+        }
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 34
+      },
+      "id": 37
+    },
+    {
+      "type": "logs",
+      "title": "Routing log",
+      "description": "One line per completed routed request: decision, user turn, difficulty confidences, tokens, duration, status and client session. The time is when the response finished.",
+      "datasource": {
+        "type": "loki",
+        "uid": "loki"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "expr": "{unit=\"glm53-gateway.service\", container=\"semantic-router\"} |= \"\\\"msg\\\":\\\"router_replay_complete\\\"\" | json decision, turn_index, hard=\"signal_confidences[\\\"complexity:difficulty:hard\\\"]\", medium=\"signal_confidences[\\\"complexity:difficulty:medium\\\"]\", easy=\"signal_confidences[\\\"complexity:difficulty:easy\\\"]\", prompt_tokens, cached_prompt_tokens, completion_tokens, duration_ms, response_status, session_id | line_format \"{{.decision}}  turn={{.turn_index}}  hard={{printf \\\"%.2f\\\" (float64 .hard)}} medium={{printf \\\"%.2f\\\" (float64 .medium)}} easy={{printf \\\"%.2f\\\" (float64 .easy)}}  prompt={{.prompt_tokens}} (cached {{.cached_prompt_tokens}})  generated={{.completion_tokens}}  {{div (int .duration_ms) 1000}}s  status={{.response_status}}  session={{.session_id}}\"",
+          "queryType": "range"
+        }
+      ],
+      "options": {
+        "showTime": true,
+        "wrapLogMessage": false,
+        "sortOrder": "Descending",
+        "enableLogDetails": true,
+        "dedupStrategy": "none",
+        "prettifyLogMessage": false
+      },
+      "gridPos": {
+        "h": 9,
+        "w": 24,
+        "x": 0,
+        "y": 42
+      },
+      "id": 38
+    },
+    {
+      "type": "row",
       "title": "Memory, GPU and host",
       "id": 11,
       "collapsed": false,
@@ -643,7 +1685,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 21
+        "y": 51
       },
       "panels": []
     },
@@ -708,7 +1750,7 @@
         "h": 5,
         "w": 6,
         "x": 0,
-        "y": 22
+        "y": 52
       }
     },
     {
@@ -777,7 +1819,7 @@
         "h": 5,
         "w": 6,
         "x": 6,
-        "y": 22
+        "y": 52
       }
     },
     {
@@ -846,7 +1888,7 @@
         "h": 5,
         "w": 6,
         "x": 12,
-        "y": 22
+        "y": 52
       }
     },
     {
@@ -907,7 +1949,7 @@
         "h": 5,
         "w": 6,
         "x": 18,
-        "y": 22
+        "y": 52
       }
     },
     {
@@ -976,7 +2018,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 27
+        "y": 57
       }
     },
     {
@@ -1027,7 +2069,7 @@
         "h": 8,
         "w": 6,
         "x": 12,
-        "y": 27
+        "y": 57
       }
     },
     {
@@ -1087,7 +2129,7 @@
         "h": 8,
         "w": 6,
         "x": 18,
-        "y": 27
+        "y": 57
       }
     },
     {
@@ -1138,7 +2180,7 @@
         "h": 8,
         "w": 8,
         "x": 0,
-        "y": 35
+        "y": 65
       }
     },
     {
@@ -1189,7 +2231,7 @@
         "h": 8,
         "w": 8,
         "x": 8,
-        "y": 35
+        "y": 65
       }
     },
     {
@@ -1249,7 +2291,7 @@
         "h": 8,
         "w": 8,
         "x": 16,
-        "y": 35
+        "y": 65
       }
     },
     {
@@ -1261,7 +2303,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 43
+        "y": 73
       },
       "panels": []
     },
@@ -1297,7 +2339,7 @@
         "h": 9,
         "w": 24,
         "x": 0,
-        "y": 44
+        "y": 74
       }
     },
     {
@@ -1332,7 +2374,7 @@
         "h": 10,
         "w": 12,
         "x": 0,
-        "y": 53
+        "y": 83
       }
     },
     {
@@ -1367,7 +2409,7 @@
         "h": 10,
         "w": 12,
         "x": 12,
-        "y": 53
+        "y": 83
       }
     },
     {
@@ -1402,7 +2444,7 @@
         "h": 9,
         "w": 12,
         "x": 0,
-        "y": 63
+        "y": 93
       }
     },
     {
@@ -1437,7 +2479,7 @@
         "h": 9,
         "w": 12,
         "x": 12,
-        "y": 63
+        "y": 93
       }
     },
     {
@@ -1472,7 +2514,7 @@
         "h": 8,
         "w": 24,
         "x": 0,
-        "y": 72
+        "y": 102
       }
     }
   ]

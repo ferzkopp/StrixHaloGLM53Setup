@@ -437,7 +437,8 @@ cd /data/glm53/gateway && docker compose --env-file gateway.env ps   # your inst
 
 The router's management API listens on `127.0.0.1:8898`. Its Prometheus metrics
 server can only bind all interfaces, so the gateway turns it off (`-metrics-port=0`);
-router traces still reach the collector.
+router traces still reach the collector, and the Grafana dashboard charts routing from
+the router's JSON log (`routing_decision` and `router_replay_complete` events) in Loki.
 
 ## VantaMCPd: cluster tools over MCP (optional)
 
@@ -545,7 +546,7 @@ Dashboards (folder **Strix Halo**):
 
 | Dashboard | Content |
 |---|---|
-| GLM-5.3 on Strix Halo | Decode and prompt speed, MTP draft acceptance, token rates, llama-server queue, gateway requests and p95 latency by route; GTT use, available RAM, swap, memory pressure, GPU busy, power and temperature, CPU and disk; logs: journald warnings and errors, llama-server, each gateway container, Traefik 4xx/5xx, kernel (amdgpu, OOM), SSH and Tailscale |
+| GLM-5.3 on Strix Halo | Decode and prompt speed, MTP draft acceptance, token rates, llama-server queue, gateway requests and p95 latency by route; semantic router (from its JSON log in Loki): requests and share per decision, routing overhead, schema rejections and failures, Vela's easy/medium/hard confidences per request, duration and tokens per decision, and a routing log; GTT use, available RAM, swap, memory pressure, GPU busy, power and temperature, CPU and disk; logs: journald warnings and errors, llama-server, each gateway container, Traefik 4xx/5xx, kernel (amdgpu, OOM), SSH and Tailscale |
 | VantaMCPd | Commands per node, agent (MCP tool) commands, failures, sudo use and p95 duration; logs of agent actions, failed commands, the `vantamcpd` service and all commands |
 
 Logs in Loki, by label:
@@ -569,6 +570,7 @@ Example queries for **Explore** (as admin):
 {service_name="vanta", origin="agent"} | json | line_format "{{.node}} {{.tool}}: {{.command}}"
 sum by (node) (count_over_time({service_name="vanta", ok="false"}[1h]))
 {unit="glm53-gateway.service", container="semantic-router"} |= "routing_decision"
+sum by (decision) (count_over_time({container="semantic-router"} |= "\"msg\":\"routing_decision\"" | json decision [1h]))
 {unit="kernel"} |~ "(?i)amdgpu|out of memory"
 ```
 
