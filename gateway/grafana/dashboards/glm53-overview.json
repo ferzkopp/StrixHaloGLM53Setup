@@ -650,7 +650,7 @@
     {
       "type": "stat",
       "title": "Routed requests",
-      "description": "Requests per routing decision in the time range (router `routing_decision` log events).",
+      "description": "Requests per routing decision in the time range (router `routing_decision` log events). Only the current decisions (hard-max-effort, medium-high-effort, default-low-effort) are shown.",
       "datasource": {
         "type": "loki",
         "uid": "loki"
@@ -662,7 +662,7 @@
             "type": "loki",
             "uid": "loki"
           },
-          "expr": "sum by (decision) (count_over_time({unit=\"glm53-gateway.service\", container=\"semantic-router\"} |= \"\\\"msg\\\":\\\"routing_decision\\\"\" | json decision [$__range]))",
+          "expr": "sum by (decision) (count_over_time({unit=\"glm53-gateway.service\", container=\"semantic-router\"} |= \"\\\"msg\\\":\\\"routing_decision\\\"\" | json decision | decision=~\"hard-max-effort|medium-high-effort|default-low-effort\" [$__range]))",
           "legendFormat": "{{decision}}",
           "queryType": "instant"
         }
@@ -689,21 +689,6 @@
           {
             "matcher": {
               "id": "byName",
-              "options": "vision"
-            },
-            "properties": [
-              {
-                "id": "color",
-                "value": {
-                  "mode": "fixed",
-                  "fixedColor": "purple"
-                }
-              }
-            ]
-          },
-          {
-            "matcher": {
-              "id": "byName",
               "options": "hard-max-effort"
             },
             "properties": [
@@ -727,21 +712,6 @@
                 "value": {
                   "mode": "fixed",
                   "fixedColor": "orange"
-                }
-              }
-            ]
-          },
-          {
-            "matcher": {
-              "id": "byName",
-              "options": "hard-high-effort"
-            },
-            "properties": [
-              {
-                "id": "color",
-                "value": {
-                  "mode": "fixed",
-                  "fixedColor": "yellow"
                 }
               }
             ]
@@ -812,7 +782,7 @@
     {
       "type": "stat",
       "title": "Effort mix",
-      "description": "Share of routed requests per GLM reasoning effort in the time range: easy requests run at low, medium at high and hard at max. \"vision\" counts requests the router sent to a vision model, before images became descriptions.",
+      "description": "Share of routed requests per GLM reasoning effort in the time range: easy requests run at low, medium at high and hard at max.",
       "datasource": {
         "type": "loki",
         "uid": "loki"
@@ -824,7 +794,7 @@
             "type": "loki",
             "uid": "loki"
           },
-          "expr": "sum by (reasoning_effort) (count_over_time({unit=\"glm53-gateway.service\", container=\"semantic-router\"} |= \"\\\"msg\\\":\\\"routing_decision\\\"\" | json reasoning_effort | label_format reasoning_effort=`{{ or .reasoning_effort \"vision\" }}` [$__range])) / on() group_left sum(count_over_time({unit=\"glm53-gateway.service\", container=\"semantic-router\"} |= \"\\\"msg\\\":\\\"routing_decision\\\"\" [$__range]))",
+          "expr": "sum by (reasoning_effort) (count_over_time({unit=\"glm53-gateway.service\", container=\"semantic-router\"} |= \"\\\"msg\\\":\\\"routing_decision\\\"\" | json reasoning_effort, decision | decision=~\"hard-max-effort|medium-high-effort|default-low-effort\" [$__range])) / on() group_left sum(count_over_time({unit=\"glm53-gateway.service\", container=\"semantic-router\"} |= \"\\\"msg\\\":\\\"routing_decision\\\"\" | json reasoning_effort, decision | decision=~\"hard-max-effort|medium-high-effort|default-low-effort\" [$__range]))",
           "queryType": "instant"
         }
       ],
@@ -888,21 +858,6 @@
                 "value": {
                   "mode": "fixed",
                   "fixedColor": "green"
-                }
-              }
-            ]
-          },
-          {
-            "matcher": {
-              "id": "byName",
-              "options": "vision"
-            },
-            "properties": [
-              {
-                "id": "color",
-                "value": {
-                  "mode": "fixed",
-                  "fixedColor": "purple"
                 }
               }
             ]
@@ -1170,7 +1125,7 @@
         "type": "loki",
         "uid": "loki"
       },
-      "description": "Chat images the request normalizer replaced with text for GLM: newly described by the vision model, reused from its cache (an image already seen in the conversation), or unavailable (no vision model, an error, or an unsupported image), plus the average time for a new description. See docs/vision.md.",
+      "description": "Chat requests that contained images, and their images: newly described by the vision model, reused from its cache (an image already seen in the conversation), or unavailable (no vision model, an error, or an unsupported image), plus the average time for a new description. Images become text before routing, so these requests are counted under GLM's decisions. See docs/vision.md.",
       "targets": [
         {
           "refId": "A",
@@ -1189,6 +1144,15 @@
           },
           "queryType": "instant",
           "expr": "avg(avg_over_time({unit=\"glm53-gateway.service\", container=\"request-normalizer\"} |= \"normalizer: image \" | regexp \"normalizer: image (?P<record>.*)\" | line_format \"{{.record}}\" | json source, duration_ms | source=\"described\" | unwrap duration_ms | __error__=\"\" [$__range]))"
+        },
+        {
+          "refId": "C",
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "queryType": "instant",
+          "expr": "sum(count_over_time({unit=\"glm53-gateway.service\", container=\"request-normalizer\"} |= \"normalizer: compatibility \" |~ \"; images=[0-9]+\" [$__range])) or vector(0)"
         }
       ],
       "transformations": [
@@ -1302,6 +1266,25 @@
                 }
               }
             ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Value #C"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "requests"
+              },
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "text"
+                }
+              }
+            ]
           }
         ]
       },
@@ -1329,7 +1312,7 @@
     {
       "type": "timeseries",
       "title": "Routing decisions",
-      "description": "Routed requests per interval, stacked by decision.",
+      "description": "Routed requests per interval, stacked by decision. Only the current decisions (hard-max-effort, medium-high-effort, default-low-effort) are shown.",
       "datasource": {
         "type": "loki",
         "uid": "loki"
@@ -1341,7 +1324,7 @@
             "type": "loki",
             "uid": "loki"
           },
-          "expr": "sum by (decision) (count_over_time({unit=\"glm53-gateway.service\", container=\"semantic-router\"} |= \"\\\"msg\\\":\\\"routing_decision\\\"\" | json decision [$__interval]))",
+          "expr": "sum by (decision) (count_over_time({unit=\"glm53-gateway.service\", container=\"semantic-router\"} |= \"\\\"msg\\\":\\\"routing_decision\\\"\" | json decision | decision=~\"hard-max-effort|medium-high-effort|default-low-effort\" [$__interval]))",
           "legendFormat": "{{decision}}",
           "queryType": "range"
         }
@@ -1363,21 +1346,6 @@
           "decimals": 0
         },
         "overrides": [
-          {
-            "matcher": {
-              "id": "byName",
-              "options": "vision"
-            },
-            "properties": [
-              {
-                "id": "color",
-                "value": {
-                  "mode": "fixed",
-                  "fixedColor": "purple"
-                }
-              }
-            ]
-          },
           {
             "matcher": {
               "id": "byName",
@@ -1404,21 +1372,6 @@
                 "value": {
                   "mode": "fixed",
                   "fixedColor": "orange"
-                }
-              }
-            ]
-          },
-          {
-            "matcher": {
-              "id": "byName",
-              "options": "hard-high-effort"
-            },
-            "properties": [
-              {
-                "id": "color",
-                "value": {
-                  "mode": "fixed",
-                  "fixedColor": "yellow"
                 }
               }
             ]
@@ -1585,7 +1538,7 @@
     {
       "type": "timeseries",
       "title": "Request duration by decision",
-      "description": "End-to-end duration of each routed request (router to last streamed token), averaged per interval. Large prompts without a cache hit take minutes regardless of effort.",
+      "description": "End-to-end duration of each routed request (router to last streamed token), averaged per interval. Large prompts without a cache hit take minutes regardless of effort. Only the current decisions (hard-max-effort, medium-high-effort, default-low-effort) are shown.",
       "datasource": {
         "type": "loki",
         "uid": "loki"
@@ -1597,7 +1550,7 @@
             "type": "loki",
             "uid": "loki"
           },
-          "expr": "avg by (decision) (avg_over_time({unit=\"glm53-gateway.service\", container=\"semantic-router\"} |= \"\\\"msg\\\":\\\"router_replay_complete\\\"\" | json decision, duration_ms | unwrap duration_ms | __error__=\"\" [$__interval]))",
+          "expr": "avg by (decision) (avg_over_time({unit=\"glm53-gateway.service\", container=\"semantic-router\"} |= \"\\\"msg\\\":\\\"router_replay_complete\\\"\" | json decision, duration_ms | decision=~\"hard-max-effort|medium-high-effort|default-low-effort\" | unwrap duration_ms | __error__=\"\" [$__interval]))",
           "legendFormat": "{{decision}}",
           "queryType": "range"
         }
@@ -1615,21 +1568,6 @@
           }
         },
         "overrides": [
-          {
-            "matcher": {
-              "id": "byName",
-              "options": "vision"
-            },
-            "properties": [
-              {
-                "id": "color",
-                "value": {
-                  "mode": "fixed",
-                  "fixedColor": "purple"
-                }
-              }
-            ]
-          },
           {
             "matcher": {
               "id": "byName",
@@ -1656,21 +1594,6 @@
                 "value": {
                   "mode": "fixed",
                   "fixedColor": "orange"
-                }
-              }
-            ]
-          },
-          {
-            "matcher": {
-              "id": "byName",
-              "options": "hard-high-effort"
-            },
-            "properties": [
-              {
-                "id": "color",
-                "value": {
-                  "mode": "fixed",
-                  "fixedColor": "yellow"
                 }
               }
             ]
@@ -1715,7 +1638,7 @@
     {
       "type": "table",
       "title": "Decision summary (time range)",
-      "description": "Per routing decision over the dashboard time range: completed requests, average prompt and cached prompt tokens, average and total generated tokens, duration p50/p95, and the median hard confidence of the difficulty signal.",
+      "description": "Per routing decision over the dashboard time range: completed requests, average prompt and cached prompt tokens, average and total generated tokens, duration p50/p95, and the median hard confidence of the difficulty signal. Only the current decisions (hard-max-effort, medium-high-effort, default-low-effort) are shown.",
       "datasource": {
         "type": "loki",
         "uid": "loki"
@@ -1727,7 +1650,7 @@
             "type": "loki",
             "uid": "loki"
           },
-          "expr": "sum by (decision) (count_over_time({unit=\"glm53-gateway.service\", container=\"semantic-router\"} |= \"\\\"msg\\\":\\\"router_replay_complete\\\"\" | json decision [$__range]))",
+          "expr": "sum by (decision) (count_over_time({unit=\"glm53-gateway.service\", container=\"semantic-router\"} |= \"\\\"msg\\\":\\\"router_replay_complete\\\"\" | json decision | decision=~\"hard-max-effort|medium-high-effort|default-low-effort\" [$__range]))",
           "queryType": "instant"
         },
         {
@@ -1736,7 +1659,7 @@
             "type": "loki",
             "uid": "loki"
           },
-          "expr": "avg by (decision) (avg_over_time({unit=\"glm53-gateway.service\", container=\"semantic-router\"} |= \"\\\"msg\\\":\\\"router_replay_complete\\\"\" | json decision, prompt_tokens | unwrap prompt_tokens | __error__=\"\" [$__range]))",
+          "expr": "avg by (decision) (avg_over_time({unit=\"glm53-gateway.service\", container=\"semantic-router\"} |= \"\\\"msg\\\":\\\"router_replay_complete\\\"\" | json decision, prompt_tokens | decision=~\"hard-max-effort|medium-high-effort|default-low-effort\" | unwrap prompt_tokens | __error__=\"\" [$__range]))",
           "queryType": "instant"
         },
         {
@@ -1745,7 +1668,7 @@
             "type": "loki",
             "uid": "loki"
           },
-          "expr": "avg by (decision) (avg_over_time({unit=\"glm53-gateway.service\", container=\"semantic-router\"} |= \"\\\"msg\\\":\\\"router_replay_complete\\\"\" | json decision, cached_prompt_tokens | unwrap cached_prompt_tokens | __error__=\"\" [$__range]))",
+          "expr": "avg by (decision) (avg_over_time({unit=\"glm53-gateway.service\", container=\"semantic-router\"} |= \"\\\"msg\\\":\\\"router_replay_complete\\\"\" | json decision, cached_prompt_tokens | decision=~\"hard-max-effort|medium-high-effort|default-low-effort\" | unwrap cached_prompt_tokens | __error__=\"\" [$__range]))",
           "queryType": "instant"
         },
         {
@@ -1754,7 +1677,7 @@
             "type": "loki",
             "uid": "loki"
           },
-          "expr": "avg by (decision) (avg_over_time({unit=\"glm53-gateway.service\", container=\"semantic-router\"} |= \"\\\"msg\\\":\\\"router_replay_complete\\\"\" | json decision, completion_tokens | unwrap completion_tokens | __error__=\"\" [$__range]))",
+          "expr": "avg by (decision) (avg_over_time({unit=\"glm53-gateway.service\", container=\"semantic-router\"} |= \"\\\"msg\\\":\\\"router_replay_complete\\\"\" | json decision, completion_tokens | decision=~\"hard-max-effort|medium-high-effort|default-low-effort\" | unwrap completion_tokens | __error__=\"\" [$__range]))",
           "queryType": "instant"
         },
         {
@@ -1763,7 +1686,7 @@
             "type": "loki",
             "uid": "loki"
           },
-          "expr": "sum by (decision) (sum_over_time({unit=\"glm53-gateway.service\", container=\"semantic-router\"} |= \"\\\"msg\\\":\\\"router_replay_complete\\\"\" | json decision, completion_tokens | unwrap completion_tokens | __error__=\"\" [$__range]))",
+          "expr": "sum by (decision) (sum_over_time({unit=\"glm53-gateway.service\", container=\"semantic-router\"} |= \"\\\"msg\\\":\\\"router_replay_complete\\\"\" | json decision, completion_tokens | decision=~\"hard-max-effort|medium-high-effort|default-low-effort\" | unwrap completion_tokens | __error__=\"\" [$__range]))",
           "queryType": "instant"
         },
         {
@@ -1772,7 +1695,7 @@
             "type": "loki",
             "uid": "loki"
           },
-          "expr": "quantile_over_time(0.5, {unit=\"glm53-gateway.service\", container=\"semantic-router\"} |= \"\\\"msg\\\":\\\"router_replay_complete\\\"\" | json decision, duration_ms | unwrap duration_ms | __error__=\"\" [$__range]) by (decision)",
+          "expr": "quantile_over_time(0.5, {unit=\"glm53-gateway.service\", container=\"semantic-router\"} |= \"\\\"msg\\\":\\\"router_replay_complete\\\"\" | json decision, duration_ms | decision=~\"hard-max-effort|medium-high-effort|default-low-effort\" | unwrap duration_ms | __error__=\"\" [$__range]) by (decision)",
           "queryType": "instant"
         },
         {
@@ -1781,7 +1704,7 @@
             "type": "loki",
             "uid": "loki"
           },
-          "expr": "quantile_over_time(0.95, {unit=\"glm53-gateway.service\", container=\"semantic-router\"} |= \"\\\"msg\\\":\\\"router_replay_complete\\\"\" | json decision, duration_ms | unwrap duration_ms | __error__=\"\" [$__range]) by (decision)",
+          "expr": "quantile_over_time(0.95, {unit=\"glm53-gateway.service\", container=\"semantic-router\"} |= \"\\\"msg\\\":\\\"router_replay_complete\\\"\" | json decision, duration_ms | decision=~\"hard-max-effort|medium-high-effort|default-low-effort\" | unwrap duration_ms | __error__=\"\" [$__range]) by (decision)",
           "queryType": "instant"
         },
         {
@@ -1790,7 +1713,7 @@
             "type": "loki",
             "uid": "loki"
           },
-          "expr": "quantile_over_time(0.5, {unit=\"glm53-gateway.service\", container=\"semantic-router\"} |= \"\\\"msg\\\":\\\"router_replay_complete\\\"\" | json decision, v=\"signal_confidences[\\\"complexity:difficulty:hard\\\"]\" | unwrap v | __error__=\"\" [$__range]) by (decision)",
+          "expr": "quantile_over_time(0.5, {unit=\"glm53-gateway.service\", container=\"semantic-router\"} |= \"\\\"msg\\\":\\\"router_replay_complete\\\"\" | json decision, v=\"signal_confidences[\\\"complexity:difficulty:hard\\\"]\" | decision=~\"hard-max-effort|medium-high-effort|default-low-effort\" | unwrap v | __error__=\"\" [$__range]) by (decision)",
           "queryType": "instant"
         }
       ],
@@ -1993,10 +1916,6 @@
                   {
                     "type": "value",
                     "options": {
-                      "vision": {
-                        "color": "purple",
-                        "index": 0
-                      },
                       "hard-max-effort": {
                         "color": "red",
                         "index": 1
@@ -2004,10 +1923,6 @@
                       "medium-high-effort": {
                         "color": "orange",
                         "index": 2
-                      },
-                      "hard-high-effort": {
-                        "color": "yellow",
-                        "index": 3
                       },
                       "default-low-effort": {
                         "color": "green",
@@ -2051,7 +1966,7 @@
             "type": "loki",
             "uid": "loki"
           },
-          "expr": "{unit=\"glm53-gateway.service\", container=\"semantic-router\"} |= \"\\\"msg\\\":\\\"router_replay_complete\\\"\" | json decision, turn_index, hard=\"signal_confidences[\\\"complexity:difficulty:hard\\\"]\", medium=\"signal_confidences[\\\"complexity:difficulty:medium\\\"]\", easy=\"signal_confidences[\\\"complexity:difficulty:easy\\\"]\", prompt_tokens, cached_prompt_tokens, completion_tokens, duration_ms, response_status, session_id | line_format \"{{.decision}}  turn={{.turn_index}}  hard={{printf \\\"%.2f\\\" (float64 .hard)}} medium={{printf \\\"%.2f\\\" (float64 .medium)}} easy={{printf \\\"%.2f\\\" (float64 .easy)}}  prompt={{.prompt_tokens}} (cached {{.cached_prompt_tokens}})  generated={{.completion_tokens}}  {{div (int .duration_ms) 1000}}s  status={{.response_status}}  session={{.session_id}}\"",
+          "expr": "{unit=\"glm53-gateway.service\", container=\"semantic-router\"} |= \"\\\"msg\\\":\\\"router_replay_complete\\\"\" | json decision, turn_index, hard=\"signal_confidences[\\\"complexity:difficulty:hard\\\"]\", medium=\"signal_confidences[\\\"complexity:difficulty:medium\\\"]\", easy=\"signal_confidences[\\\"complexity:difficulty:easy\\\"]\", prompt_tokens, cached_prompt_tokens, completion_tokens, duration_ms, response_status, session_id | decision=~\"hard-max-effort|medium-high-effort|default-low-effort\" | line_format \"{{.decision}}  turn={{.turn_index}}  hard={{printf \\\"%.2f\\\" (float64 .hard)}} medium={{printf \\\"%.2f\\\" (float64 .medium)}} easy={{printf \\\"%.2f\\\" (float64 .easy)}}  prompt={{.prompt_tokens}} (cached {{.cached_prompt_tokens}})  generated={{.completion_tokens}}  {{div (int .duration_ms) 1000}}s  status={{.response_status}}  session={{.session_id}}\"",
           "queryType": "range"
         }
       ],
