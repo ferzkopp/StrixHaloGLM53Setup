@@ -689,7 +689,22 @@
           {
             "matcher": {
               "id": "byName",
-              "options": "hard-high-effort"
+              "options": "hard-max-effort"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "red"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "medium-high-effort"
             },
             "properties": [
               {
@@ -697,6 +712,21 @@
                 "value": {
                   "mode": "fixed",
                   "fixedColor": "orange"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "hard-high-effort"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "yellow"
                 }
               }
             ]
@@ -766,8 +796,8 @@
     },
     {
       "type": "stat",
-      "title": "High-effort share",
-      "description": "Share of routed requests that ran GLM at reasoning effort high (decision hard-high-effort).",
+      "title": "Effort mix",
+      "description": "Share of routed requests per GLM reasoning effort (low, high, max) in the time range. easy requests run at low, medium at high and hard at max.",
       "datasource": {
         "type": "loki",
         "uid": "loki"
@@ -779,8 +809,7 @@
             "type": "loki",
             "uid": "loki"
           },
-          "expr": "(sum(count_over_time({unit=\"glm53-gateway.service\", container=\"semantic-router\"} |= \"\\\"msg\\\":\\\"routing_decision\\\"\" | json decision | decision=\"hard-high-effort\" [$__range])) or vector(0)) / sum(count_over_time({unit=\"glm53-gateway.service\", container=\"semantic-router\"} |= \"\\\"msg\\\":\\\"routing_decision\\\"\" [$__range]))",
-          "legendFormat": "high effort",
+          "expr": "sum by (reasoning_effort) (count_over_time({unit=\"glm53-gateway.service\", container=\"semantic-router\"} |= \"\\\"msg\\\":\\\"routing_decision\\\"\" | json reasoning_effort [$__range])) / on() group_left sum(count_over_time({unit=\"glm53-gateway.service\", container=\"semantic-router\"} |= \"\\\"msg\\\":\\\"routing_decision\\\"\" [$__range]))",
           "queryType": "instant"
         }
       ],
@@ -802,7 +831,53 @@
           },
           "noValue": "0"
         },
-        "overrides": []
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "max"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "red"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "high"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "orange"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "low"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "green"
+                }
+              }
+            ]
+          }
+        ]
       },
       "options": {
         "reduceOptions": {
@@ -823,7 +898,32 @@
         "x": 6,
         "y": 22
       },
-      "id": 31
+      "id": 31,
+      "transformations": [
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {
+              "Time": true
+            }
+          }
+        },
+        {
+          "id": "rowsToFields",
+          "options": {
+            "mappings": [
+              {
+                "fieldName": "reasoning_effort",
+                "handlerKey": "field.name"
+              },
+              {
+                "fieldName": "Value #A",
+                "handlerKey": "field.value"
+              }
+            ]
+          }
+        }
+      ]
     },
     {
       "type": "stat",
@@ -1073,7 +1173,22 @@
           {
             "matcher": {
               "id": "byName",
-              "options": "hard-high-effort"
+              "options": "hard-max-effort"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "red"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "medium-high-effort"
             },
             "properties": [
               {
@@ -1081,6 +1196,21 @@
                 "value": {
                   "mode": "fixed",
                   "fixedColor": "orange"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "hard-high-effort"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "yellow"
                 }
               }
             ]
@@ -1125,7 +1255,7 @@
     {
       "type": "timeseries",
       "title": "Difficulty signal per request",
-      "description": "Vela's complexity confidences (easy, medium, hard) per routed request. The highest one is the matched label; hard selects reasoning effort high, easy and medium select low. Agent tool-call follow-ups reuse the classification of their user turn, so a long agent loop shows one flat level.",
+      "description": "Vela's complexity confidences (easy, medium, hard) per routed request. The highest one is the matched label: easy runs GLM at reasoning effort low, medium at high and hard at max. Routing scores the last real user message (global.router.routing_input skips and strips coding-agent context), and agent tool-call follow-ups reuse the classification of their user turn, so a long agent loop shows one flat level.",
       "datasource": {
         "type": "loki",
         "uid": "loki"
@@ -1280,7 +1410,22 @@
           {
             "matcher": {
               "id": "byName",
-              "options": "hard-high-effort"
+              "options": "hard-max-effort"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "red"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "medium-high-effort"
             },
             "properties": [
               {
@@ -1288,6 +1433,21 @@
                 "value": {
                   "mode": "fixed",
                   "fixedColor": "orange"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "hard-high-effort"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "yellow"
                 }
               }
             ]
@@ -1610,13 +1770,21 @@
                   {
                     "type": "value",
                     "options": {
-                      "hard-high-effort": {
-                        "color": "orange",
+                      "hard-max-effort": {
+                        "color": "red",
                         "index": 0
+                      },
+                      "medium-high-effort": {
+                        "color": "orange",
+                        "index": 1
+                      },
+                      "hard-high-effort": {
+                        "color": "yellow",
+                        "index": 2
                       },
                       "default-low-effort": {
                         "color": "green",
-                        "index": 1
+                        "index": 3
                       }
                     }
                   }

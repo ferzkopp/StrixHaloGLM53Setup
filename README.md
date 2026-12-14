@@ -50,7 +50,7 @@ flowchart TB
     clients -->|"Tailscale, no client keys<br/>/v1, /direct/v1, /mcp, /vanta/, /grafana/"| traefik
     traefik -->|"/v1 + model key"| normalizer
     normalizer -->|"Adapt extensions and preserve context"| router
-    router -->|"reasoning_effort: low / high"| llama
+    router -->|"reasoning_effort: low / high / max"| llama
     traefik -->|"/direct/v1 + model key, /health"| llama
     traefik -->|"/mcp + Vanta token, /vanta/"| vanta
     traefik -->|"/grafana/"| grafana
@@ -364,15 +364,28 @@ The whole gateway uses about 2.5–4 GiB of the roughly 13 GiB left after GLM lo
 
 **Semantic routing.** Vela 2.0 0.3B runs on the CPU and classifies requests in about
 40 ms. Its 1.2 GB download is cached in `gateway/state/router-models` on first
-start. The recipe in `gateway/router/config.yaml` selects:
+start. It rates the request easy, medium or hard, and the recipe in
+`gateway/router/config.yaml` maps that to GLM's three effort levels:
 
 | Decision | When | GLM `reasoning_effort` |
 |---|---|---|
-| `hard-high-effort` | complexity signal says `hard` | `high` |
-| `default-low-effort` | everything else | `low` |
+| `hard-max-effort` | complexity signal says `hard` | `max` |
+| `medium-high-effort` | complexity signal says `medium` (most coding-agent tasks) | `high` |
+| `default-low-effort` | `easy`, or no verdict | `low` |
 
 - Clients keep using model `glm-5.3-flash`; the listener routes every model name through
   the recipe (`vllm-sr/auto`). The decision overrides any effort the client sends.
+- The complexity signal scores only the last user message. Coding agents add their own
+  context as user messages: GitHub Copilot appends a `<system_reminder>` tool list, which
+  Vela rated hard every time and which sent almost every turn to the top effort.
+  `global.router.routing_input` therefore skips reminder-only user messages and strips
+  Copilot context blocks (`<system_reminder>`, `<current_datetime>`, `<tagged_files>`, …)
+  from the routing text. GLM still receives the full request. Agent tool-call follow-ups
+  keep the decision of their user turn.
+- `max` effort can reason for many minutes (64K output tokens take about 55 minutes).
+- Preview a decision without generating an answer:
+  `curl -s -X POST http://127.0.0.1:8898/api/v1/routing/preview -H 'Content-Type: application/json' -d '{"model":"vllm-sr/auto","messages":[{"role":"user","content":"Reply with OK."}]}'`
+  (`routing_decision` and `signal_confidences` in the answer).
 - Responses carry `x-vsr-selected-decision`; send `x-vsr-debug: true` to also get
   `x-vsr-trace` with the matched signals and confidence.
 - `/direct/v1` bypasses the router and keeps the client's `reasoning_effort` (for example
@@ -551,7 +564,7 @@ Dashboards (folder **Strix Halo**):
 
 | Dashboard | Content |
 |---|---|
-| GLM-5.3 on Strix Halo | Decode and prompt speed, MTP draft acceptance, token rates, llama-server queue, gateway requests and p95 latency by route; semantic router (from its JSON log in Loki): requests and share per decision, routing overhead, schema rejections and failures, Vela's easy/medium/hard confidences per request, duration and tokens per decision, and a routing log; GTT use, available RAM, swap, memory pressure, GPU busy, power and temperature, CPU and disk; logs: journald warnings and errors, llama-server, each gateway container, Traefik 4xx/5xx, kernel (amdgpu, OOM), SSH and Tailscale |
+| GLM-5.3 on Strix Halo | Decode and prompt speed, MTP draft acceptance, token rates, llama-server queue, gateway requests and p95 latency by route; semantic router (from its JSON log in Loki): requests per decision, effort mix (low, high, max), routing overhead, schema rejections and failures, Vela's easy/medium/hard confidences per request, duration and tokens per decision, and a routing log; GTT use, available RAM, swap, memory pressure, GPU busy, power and temperature, CPU and disk; logs: journald warnings and errors, llama-server, each gateway container, Traefik 4xx/5xx, kernel (amdgpu, OOM), SSH and Tailscale |
 | VantaMCPd | Node filter; nodes seen, commands, agent commands, failures, timeouts and truncated output, sudo use; commands, failures and p95 duration per node; agent commands per MCP tool and per module, background (engine) work by task, a per-tool summary (nodes, failures, sudo, duration, output size) and a per-node summary (address, commands, failures, duration, output); logs of agent actions with tool parameters, failed commands, the `vantamcpd` service and all commands |
 
 Logs in Loki, by label:
@@ -801,7 +814,7 @@ reference to a placeholder value; the real model key never leaves the server:
   131072, compacts sooner and shortens uncached prefills.
 - If you change `GLM_CTX`, update both values.
 - There is one slot. Parallel requests, such as a benchmark run, queue behind each other.
-- The gateway chooses `low` or `high` effort per request. To bypass it, use
+- The gateway chooses `low`, `high` or `max` effort per request. To bypass it, use
   `/direct/v1/chat/completions`: client effort is preserved, defaulting to `low`
   when omitted. Both API paths through port 8000 archive Copilot exchanges.
 

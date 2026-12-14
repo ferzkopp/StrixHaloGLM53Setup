@@ -68,17 +68,21 @@ providers:
 recipes:
   - name: glm
     signals:
+      # Vela answers easy, medium or hard for the last user message (see
+      # global.router.routing_input for what that text excludes).
       complexity:
         - name: difficulty
           description: Requests that need multi-step reasoning or careful synthesis.
-          labels: [hard]
+          labels: [easy, medium, hard]
       # For the vision placeholder:
       # input_modality:
       #   - name: image_input
       #     modality: image
     decisions:
-      - name: hard-high-effort
-        description: Hard requests run GLM at reasoning effort high.
+      # GLM-5.3 knows reasoning effort low, high and max (its chat template turns any
+      # other value into max). Max can reason for many minutes at about 22 tokens/s.
+      - name: hard-max-effort
+        description: Hard requests run GLM at reasoning effort max.
         priority: 200
         rules:
           operator: AND
@@ -87,6 +91,20 @@ recipes:
             - type: complexity
               name: difficulty
               label: hard
+        modelRefs:
+          - model: glm53-strix
+            use_reasoning: true
+            reasoning_effort: max
+      - name: medium-high-effort
+        description: Medium requests (most coding-agent tasks) run GLM at reasoning effort high.
+        priority: 100
+        rules:
+          operator: AND
+          on_unknown: no_match
+          conditions:
+            - type: complexity
+              name: difficulty
+              label: medium
         modelRefs:
           - model: glm53-strix
             use_reasoning: true
@@ -100,7 +118,7 @@ recipes:
       #   modelRefs:
       #     - model: vision-a4000
       - name: default-low-effort
-        description: Everything else runs GLM at reasoning effort low.
+        description: Easy requests (and anything unclassified) run GLM at reasoning effort low.
         priority: 1
         rules:
           operator: AND
@@ -121,6 +139,23 @@ global:
     # LAN and tailnet are trusted: any client may request x-vsr-trace.
     headers:
       debug: any
+    # The complexity signal reads only the last user message. Coding agents append
+    # their own context as user messages (GitHub Copilot: <system_reminder> tool lists,
+    # <current_datetime>, <tagged_files>), which Vela otherwise rates hard every time.
+    # Routing skips reminder-only messages and strips these blocks; GLM still gets the
+    # full request.
+    routing_input:
+      skip_user_messages_matching:
+        - '^\s*(?s:<system_reminder>.*</system_reminder>)\s*$'
+      strip_blocks:
+        - {start: '<system_reminder>', end: '</system_reminder>'}
+        - {start: '<current_datetime>', end: '</current_datetime>'}
+        - {start: '<tagged_files>', end: '</tagged_files>'}
+        - {start: '<attachments>', end: '</attachments>'}
+        - {start: '<environment_info>', end: '</environment_info>'}
+        - {start: '<workspace_info>', end: '</workspace_info>'}
+        - {start: '<editorContext>', end: '</editorContext>'}
+        - {start: '<reminderInstructions>', end: '</reminderInstructions>'}
   services:
     management_api:
       bind_address: 127.0.0.1
