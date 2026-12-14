@@ -341,6 +341,11 @@ one batch per line:
   `vsr.*.body_truncated`.
 - The archive holds full prompts and answers: treat `/data/logs` as confidential.
 
+Example Grafana monitoring dashboard showing model throughput, gateway traffic,
+memory usage and GPU telemetry:
+
+![GLM-5.3-Flash monitoring dashboard on Strix Halo](docs/MonitoringDashboard.png)
+
 List the last archived exchanges:
 
 ```bash
@@ -421,6 +426,10 @@ PY
 
 Add the server as a custom OpenAI-compatible endpoint in VS Code's Copilot model
 picker (tested with Copilot Chat in agent mode).
+
+Example GLM-5.3-Flash run generating a notes app in VS Code Copilot agent mode:
+
+![Sample GLM-5.3-Flash coding run in VS Code Copilot](docs/SampleRun.png)
 
 **Follow-up compatibility:** Copilot's [request builder](https://github.com/microsoft/vscode-copilot-chat/blob/main/src/extension/byok/node/openAIEndpoint.ts)
 can replay earlier reasoning as `cot_id` and `cot_summary`, which the pinned router
