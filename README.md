@@ -224,6 +224,7 @@ model, 16 GB-class models, gpt-oss-120b and frontier models.
 | [Security model](docs/security.md) | Tailnet boundary, listeners, keys, firewall, access without Tailscale |
 | [API](docs/api.md) | Endpoints, model ID, `reasoning_effort`, a local test |
 | [GitHub Copilot in VS Code](docs/vscode-copilot.md) | Custom endpoint setup, context limits, follow-up compatibility |
+| [Pi agent](docs/pi.md) | Local model and Vanta MCP configuration, Windows setup and monitoring skills |
 | [Vision model](docs/vision.md) | Optional: a VantaMCPd vision-inference model on a CUDA GPU describes chat images for GLM |
 | [VantaMCPd](docs/vanta.md) | Optional cluster tools over MCP: why, modules, example prompts, setup, access, token rotation |
 | [Monitoring](docs/monitoring.md) | Grafana, Prometheus and Loki: dashboards, retention, access, log queries |
