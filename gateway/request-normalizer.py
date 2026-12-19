@@ -254,6 +254,24 @@ class EffortFloor:
         self.efforts = OrderedDict()
         self.config_hash = None
         self.decisions = {}
+        self.config_failed = None
+
+    def effort_for(self, decision):
+        """The effort a routing decision runs with, or None if unknown."""
+        with self.lock:
+            loaded = bool(self.decisions)
+            failed = self.config_failed
+        if not loaded:
+            if failed is not None and time.monotonic() - failed < FAILURE_RETRY_SECONDS:
+                return None
+            try:
+                self.load_decisions(self.config_hash)
+            except (OSError, http.client.HTTPException, ValueError, AttributeError, TypeError):
+                with self.lock:
+                    self.config_failed = time.monotonic()
+                return None
+        with self.lock:
+            return next((effort for (_, name), effort in self.decisions.items() if name == decision), None)
 
     def load_decisions(self, config_hash):
         config = call_json(ROUTER_API, "GET", "/api/v1/config")
@@ -692,7 +710,30 @@ class Handler(BaseHTTPRequestHandler):
             record = {"request_id": self.request_id, "floor": floor, "earlier_turns": turns,
                       "previews": previews, "duration_ms": round((time.monotonic() - started) * 1000)}
             print(f"normalizer: effort-floor {json.dumps(record)}", file=sys.stderr, flush=True)
+        messages = payload.get("messages") if isinstance(payload, dict) else None
+        if isinstance(messages, list):
+            last = next((message for message in reversed(messages) if isinstance(message, dict)
+                         and message.get("role") not in ("system", "developer")), None)
+            # Agent tool steps continue their user turn and keep its decision.
+            kind = ("step" if not last or last.get("role") != "user" else "turn" if turns else "start")
+            self.effort_info = {"kind": kind, "floor": floor, "earlier_turns": turns}
         return self.adapter.encode(body)
+
+    def log_effort(self, decision):
+        """One record per routed chat request for the effort panels in Grafana."""
+        info = self.effort_info
+        effort = EFFORTS.effort_for(decision) if decision else None
+        if info["kind"] in ("start", "step"):
+            change = info["kind"]
+        elif effort is None or info["floor"] is None:
+            change = "unknown"
+        else:
+            change = "promotion" if EFFORT_RANK[effort] > EFFORT_RANK[info["floor"]] else "same"
+        record = {"request_id": self.request_id, "kind": info["kind"], "floor": info["floor"],
+                  "decision": decision, "effort": effort, "change": change}
+        if change == "promotion":
+            record["from"] = info["floor"]
+        print(f"normalizer: effort {json.dumps(record)}", file=sys.stderr, flush=True)
 
     def log_image(self, **details):
         # Size and hash only: never image data or descriptions.
@@ -702,6 +743,7 @@ class Handler(BaseHTTPRequestHandler):
     def proxy(self):
         self.close_connection = True
         self.adapter = None
+        self.effort_info = None
         self.request_id = self.headers.get("X-Request-ID", "")[:128] or uuid.uuid4().hex
         upstream = http.client.HTTPConnection(*UPSTREAM, timeout=600)
         response_started = False
@@ -737,6 +779,8 @@ class Handler(BaseHTTPRequestHandler):
                         upstream = http.client.HTTPConnection(*UPSTREAM, timeout=600)
                         continue
                 break
+            if self.effort_info is not None and response.status == 200:
+                self.log_effort(response.getheader("x-vsr-selected-decision"))
             self.send_response_only(response.status, response.reason)
             for name, value in end_to_end(response.headers):
                 self.send_header(name, value)

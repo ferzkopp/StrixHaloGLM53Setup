@@ -34,7 +34,7 @@ class StrictRouter(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("x-vsr-selected-decision", "default-low-effort")
+        self.send_header("x-vsr-selected-decision", self.headers.get("x-test-decision", "default-low-effort"))
         self.send_header("Connection", "close, x-upstream-hop")
         self.send_header("x-upstream-hop", "remove-me")
         self.end_headers()
@@ -750,6 +750,32 @@ class NormalizerTests(unittest.TestCase):
         self.assertIn("compatibility_adapter", forwarded["metadata"])
         self.assertEqual(self.effort_log(log.getvalue())["previews"], 1)
         self.assertEqual(len([c for c in services.calls if c[1] == "/api/v1/routing/preview"]), 1)
+
+    def test_effort_records_classify_starts_promotions_and_steps(self):
+        cases = [
+            ("start", self.CONVERSATION[:2], "default-low-effort", 200,
+             {"kind": "start", "floor": None, "effort": "low", "change": "start"}),
+            ("promotion", self.CONVERSATION, "hard-max-effort", 200,
+             {"kind": "turn", "floor": "high", "effort": "max", "change": "promotion", "from": "high"}),
+            ("held at the floor", self.CONVERSATION, "medium-high-effort", 200,
+             {"kind": "turn", "floor": "high", "effort": "high", "change": "same"}),
+            ("tool step", self.CONVERSATION[:6], "medium-high-effort", 200,
+             {"kind": "step", "floor": "low", "effort": "high", "change": "step"}),
+            ("preview failure", self.CONVERSATION, "default-low-effort", 503,
+             {"kind": "turn", "floor": None, "effort": "low", "change": "unknown"}),
+        ]
+        for name, messages, decision, preview_status, expected in cases:
+            with self.subTest(name):
+                self.effort_services(preview_status=preview_status)
+                with patch.object(normalizer.sys, "stderr", new_callable=io.StringIO) as log:
+                    status, _, _ = self.request(body=json.dumps({"messages": messages}).encode(), headers={
+                        "Authorization": "Bearer test-key", "Content-Type": "application/json",
+                        "x-test-decision": decision})
+                self.assertEqual(status, 200)
+                self.forwarded()
+                record = json.loads("{" + log.getvalue().split("normalizer: effort {", 1)[1].splitlines()[0])
+                self.assertEqual({key: record[key] for key in expected}, expected)
+                self.assertEqual(record["decision"], decision)
 
     def test_low_floor_single_turns_and_router_failures_leave_the_body_unchanged(self):
         cases = [

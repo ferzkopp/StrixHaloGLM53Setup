@@ -650,7 +650,7 @@
     {
       "type": "stat",
       "title": "Routed requests",
-      "description": "Requests per routing decision in the time range (router `routing_decision` log events). Only the current decisions (hard-max-effort, medium-high-effort, default-low-effort) are shown.",
+      "description": "Requests per routing decision in the time range (router `routing_decision` log events). Only the current decisions (hard-max-effort, medium-high-effort, default-low-effort) are shown. Decisions include requests raised to their conversation's effort floor (see Effort per conversation).",
       "datasource": {
         "type": "loki",
         "uid": "loki"
@@ -782,7 +782,7 @@
     {
       "type": "stat",
       "title": "Effort mix",
-      "description": "Share of routed requests per GLM reasoning effort in the time range: easy requests run at low, medium at high and hard at max.",
+      "description": "Share of routed requests per GLM reasoning effort in the time range: easy requests run at low, medium at high and hard at max. Requests of a conversation never run below the highest effort of its earlier turns, so this mix includes requests held at that floor.",
       "datasource": {
         "type": "loki",
         "uid": "loki"
@@ -1478,7 +1478,7 @@
                 "id": "color",
                 "value": {
                   "mode": "fixed",
-                  "fixedColor": "orange"
+                  "fixedColor": "red"
                 }
               }
             ]
@@ -1493,7 +1493,7 @@
                 "id": "color",
                 "value": {
                   "mode": "fixed",
-                  "fixedColor": "yellow"
+                  "fixedColor": "orange"
                 }
               }
             ]
@@ -1988,6 +1988,646 @@
     },
     {
       "type": "row",
+      "title": "Effort per conversation",
+      "collapsed": false,
+      "panels": [],
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 51
+      },
+      "id": 40
+    },
+    {
+      "type": "stat",
+      "title": "Starting effort",
+      "description": "Conversations started in the time range, by the effort of their first user turn. The effort can only rise later in a conversation, because GLM's template opens the prompt with it and a lower effort would make llama-server process the whole conversation again.",
+      "datasource": {
+        "type": "loki",
+        "uid": "loki"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "expr": "sum by (effort) (count_over_time({unit=\"glm53-gateway.service\", container=\"request-normalizer\"} |= \"normalizer: effort {\" | regexp \"normalizer: effort (?P<record>.*)\" | line_format \"{{.record}}\" | json | change=\"start\" [$__range]))",
+          "queryType": "instant",
+          "legendFormat": ""
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 0,
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "orange",
+                "value": null
+              }
+            ]
+          },
+          "noValue": "0"
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "low"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "green"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "high"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "orange"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "max"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "red"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "none",
+        "textMode": "auto",
+        "justifyMode": "auto"
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 0,
+        "y": 52
+      },
+      "id": 41,
+      "transformations": [
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {
+              "Time": true
+            }
+          }
+        },
+        {
+          "id": "rowsToFields",
+          "options": {
+            "mappings": [
+              {
+                "fieldName": "effort",
+                "handlerKey": "field.name"
+              },
+              {
+                "fieldName": "Value #A",
+                "handlerKey": "field.value"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "type": "stat",
+      "title": "Effort promotions",
+      "description": "Later user turns that the router rated above the conversation's effort so far. Each promotion processes the whole conversation again (prompt cache miss); a conversation has at most two.",
+      "datasource": {
+        "type": "loki",
+        "uid": "loki"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "expr": "sum by (transition) (count_over_time({unit=\"glm53-gateway.service\", container=\"request-normalizer\"} |= \"normalizer: effort {\" | regexp \"normalizer: effort (?P<record>.*)\" | line_format \"{{.record}}\" | json | change=\"promotion\" | label_format transition=\"{{.from}} \u2192 {{.effort}}\" [$__range]))",
+          "queryType": "instant",
+          "legendFormat": ""
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 0,
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "orange",
+                "value": null
+              }
+            ]
+          },
+          "noValue": "0"
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "low \u2192 high"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "orange"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "high \u2192 max"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "red"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "low \u2192 max"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "red"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "none",
+        "textMode": "auto",
+        "justifyMode": "auto"
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 6,
+        "y": 52
+      },
+      "id": 42,
+      "transformations": [
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {
+              "Time": true
+            }
+          }
+        },
+        {
+          "id": "rowsToFields",
+          "options": {
+            "mappings": [
+              {
+                "fieldName": "transition",
+                "handlerKey": "field.name"
+              },
+              {
+                "fieldName": "Value #A",
+                "handlerKey": "field.value"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "type": "stat",
+      "title": "Later turns promoted",
+      "description": "Share of later user turns (not agent tool steps) that raised the conversation's effort. The others ran at the conversation's effort so far and reused the prompt cache.",
+      "datasource": {
+        "type": "loki",
+        "uid": "loki"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "expr": "sum(count_over_time({unit=\"glm53-gateway.service\", container=\"request-normalizer\"} |= \"normalizer: effort {\" | regexp \"normalizer: effort (?P<record>.*)\" | line_format \"{{.record}}\" | json | change=\"promotion\" [$__range])) / sum(count_over_time({unit=\"glm53-gateway.service\", container=\"request-normalizer\"} |= \"normalizer: effort {\" | regexp \"normalizer: effort (?P<record>.*)\" | line_format \"{{.record}}\" | json | change=~\"promotion|same\" [$__range]))",
+          "queryType": "instant",
+          "legendFormat": ""
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "decimals": 0,
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "blue",
+                "value": null
+              }
+            ]
+          },
+          "noValue": "no later turns"
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "none",
+        "textMode": "auto",
+        "justifyMode": "auto"
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 12,
+        "y": 52
+      },
+      "id": 43
+    },
+    {
+      "type": "stat",
+      "title": "Prompt cache reuse",
+      "description": "Share of prompt tokens llama-server reused from its prompt cache instead of processing them, over all routed requests (router replay records).",
+      "datasource": {
+        "type": "loki",
+        "uid": "loki"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "expr": "sum(sum_over_time({unit=\"glm53-gateway.service\", container=\"semantic-router\"} |= \"\\\"msg\\\":\\\"router_replay_complete\\\"\" | json cached_prompt_tokens | unwrap cached_prompt_tokens | __error__=\"\" [$__range])) / sum(sum_over_time({unit=\"glm53-gateway.service\", container=\"semantic-router\"} |= \"\\\"msg\\\":\\\"router_replay_complete\\\"\" | json prompt_tokens | unwrap prompt_tokens | __error__=\"\" [$__range]))",
+          "queryType": "instant",
+          "legendFormat": ""
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "decimals": 0,
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "blue",
+                "value": null
+              }
+            ]
+          },
+          "noValue": "no requests in range"
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "none",
+        "textMode": "auto",
+        "justifyMode": "auto"
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 18,
+        "y": 52
+      },
+      "id": 44
+    },
+    {
+      "type": "timeseries",
+      "title": "Conversation starts and effort promotions",
+      "description": "New conversations by starting effort, and later turns that raised a conversation's effort, per interval.",
+      "datasource": {
+        "type": "loki",
+        "uid": "loki"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "expr": "sum by (effort) (count_over_time({unit=\"glm53-gateway.service\", container=\"request-normalizer\"} |= \"normalizer: effort {\" | regexp \"normalizer: effort (?P<record>.*)\" | line_format \"{{.record}}\" | json | change=\"start\" [$__interval]))",
+          "legendFormat": "start {{effort}}",
+          "queryType": "range"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "expr": "sum by (effort) (count_over_time({unit=\"glm53-gateway.service\", container=\"request-normalizer\"} |= \"normalizer: effort {\" | regexp \"normalizer: effort (?P<record>.*)\" | line_format \"{{.record}}\" | json | change=\"promotion\" [$__interval]))",
+          "legendFormat": "promoted to {{effort}}",
+          "queryType": "range"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "drawStyle": "bars",
+            "lineWidth": 1,
+            "fillOpacity": 80,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {
+              "mode": "normal"
+            }
+          },
+          "decimals": 0
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "start low"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "green"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "start high"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "orange"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "start max"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "red"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "promoted to high"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "dark-orange"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "promoted to max"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "dark-red"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 56
+      },
+      "interval": "5m",
+      "id": 45
+    },
+    {
+      "type": "timeseries",
+      "title": "Prompt tokens: reused vs processed",
+      "description": "Prompt tokens per interval that llama-server reused from its prompt cache, and those it processed (prefill at roughly 100-200 tokens/s). Spikes in processed tokens on long conversations are cache misses, such as effort promotions or a different client in between.",
+      "datasource": {
+        "type": "loki",
+        "uid": "loki"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "expr": "sum(sum_over_time({unit=\"glm53-gateway.service\", container=\"semantic-router\"} |= \"\\\"msg\\\":\\\"router_replay_complete\\\"\" | json cached_prompt_tokens | unwrap cached_prompt_tokens | __error__=\"\" [$__interval]))",
+          "legendFormat": "reused from cache",
+          "queryType": "range"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "expr": "sum(sum_over_time({unit=\"glm53-gateway.service\", container=\"semantic-router\"} |= \"\\\"msg\\\":\\\"router_replay_complete\\\"\" | json prompt_tokens | unwrap prompt_tokens | __error__=\"\" [$__interval])) - sum(sum_over_time({unit=\"glm53-gateway.service\", container=\"semantic-router\"} |= \"\\\"msg\\\":\\\"router_replay_complete\\\"\" | json cached_prompt_tokens | unwrap cached_prompt_tokens | __error__=\"\" [$__interval]))",
+          "legendFormat": "processed",
+          "queryType": "range"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "drawStyle": "bars",
+            "lineWidth": 1,
+            "fillOpacity": 80,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {
+              "mode": "normal"
+            }
+          },
+          "decimals": 0
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "reused from cache"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "blue"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "processed"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "purple"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 56
+      },
+      "interval": "5m",
+      "id": 46
+    },
+    {
+      "type": "row",
       "title": "Memory, GPU and host",
       "id": 11,
       "collapsed": false,
@@ -1995,7 +2635,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 51
+        "y": 64
       },
       "panels": []
     },
@@ -2060,7 +2700,7 @@
         "h": 5,
         "w": 6,
         "x": 0,
-        "y": 52
+        "y": 65
       }
     },
     {
@@ -2129,7 +2769,7 @@
         "h": 5,
         "w": 6,
         "x": 6,
-        "y": 52
+        "y": 65
       }
     },
     {
@@ -2198,7 +2838,7 @@
         "h": 5,
         "w": 6,
         "x": 12,
-        "y": 52
+        "y": 65
       }
     },
     {
@@ -2259,7 +2899,7 @@
         "h": 5,
         "w": 6,
         "x": 18,
-        "y": 52
+        "y": 65
       }
     },
     {
@@ -2328,7 +2968,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 57
+        "y": 70
       }
     },
     {
@@ -2379,7 +3019,7 @@
         "h": 8,
         "w": 6,
         "x": 12,
-        "y": 57
+        "y": 70
       }
     },
     {
@@ -2439,7 +3079,7 @@
         "h": 8,
         "w": 6,
         "x": 18,
-        "y": 57
+        "y": 70
       }
     },
     {
@@ -2490,7 +3130,7 @@
         "h": 8,
         "w": 8,
         "x": 0,
-        "y": 65
+        "y": 78
       }
     },
     {
@@ -2541,7 +3181,7 @@
         "h": 8,
         "w": 8,
         "x": 8,
-        "y": 65
+        "y": 78
       }
     },
     {
@@ -2601,7 +3241,7 @@
         "h": 8,
         "w": 8,
         "x": 16,
-        "y": 65
+        "y": 78
       }
     },
     {
@@ -2613,7 +3253,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 73
+        "y": 86
       },
       "panels": []
     },
@@ -2649,7 +3289,7 @@
         "h": 9,
         "w": 24,
         "x": 0,
-        "y": 74
+        "y": 87
       }
     },
     {
@@ -2684,7 +3324,7 @@
         "h": 10,
         "w": 12,
         "x": 0,
-        "y": 83
+        "y": 96
       }
     },
     {
@@ -2719,7 +3359,7 @@
         "h": 10,
         "w": 12,
         "x": 12,
-        "y": 83
+        "y": 96
       }
     },
     {
@@ -2754,7 +3394,7 @@
         "h": 9,
         "w": 12,
         "x": 0,
-        "y": 93
+        "y": 106
       }
     },
     {
@@ -2789,7 +3429,7 @@
         "h": 9,
         "w": 12,
         "x": 12,
-        "y": 93
+        "y": 106
       }
     },
     {
@@ -2824,7 +3464,7 @@
         "h": 8,
         "w": 24,
         "x": 0,
-        "y": 102
+        "y": 115
       }
     }
   ]

@@ -86,8 +86,12 @@ prompt and tools of 6K tokens:
 
 - The routing log and `x-vsr-selected-decision` show the decision that ran, including
   floored ones. The normalizer logs one `effort-floor` line per multi-turn request with
-  the floor, the number of earlier turns and previews
-  (`docker compose --env-file gateway.env logs request-normalizer`).
+  the floor, the number of earlier turns and previews, and one `effort` line per routed
+  chat request: `kind` (`start` for a conversation's first user turn, `turn` for a later
+  one, `step` for an agent tool step), the floor, the decision and effort, and `change`
+  (`start`, `promotion` with `from`, `same`, `step` or `unknown`)
+  (`docker compose --env-file gateway.env logs request-normalizer`). The **Effort per
+  conversation** row of the Grafana dashboard charts them ([Monitoring](monitoring.md)).
 - If the routing preview is unavailable, requests run without a floor (as before).
 - Only `POST /v1/chat/completions` gets a floor. `/direct/v1` keeps the client's effort.
 - A conversation is identified by its messages, not by a session ID: an edited or
