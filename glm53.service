@@ -11,7 +11,12 @@ User=@GLM_USER@
 SupplementaryGroups=render video
 WorkingDirectory=@GLM_DIR@
 EnvironmentFile=@GLM_DIR@/server.env
+RuntimeDirectory=glm53
+RuntimeDirectoryMode=0700
 ExecStartPre=/usr/bin/python3 @GLM_DIR@/check-ready.py
+# Writes GLM's chat template; GLM_EFFORT_MARKER in server.env picks the effort marker position.
+ExecStartPre=/usr/bin/python3 @GLM_DIR@/chat-template.py \
+    @GLM_DIR@/models/UD-IQ2_XXS/GLM-5.3-Flash-UD-IQ2_XXS-00001-of-00004.gguf /run/glm53/chat-template.jinja
 ExecStart=@GLM_DIR@/runtime/llama-server \
     --model @GLM_DIR@/models/UD-IQ2_XXS/GLM-5.3-Flash-UD-IQ2_XXS-00001-of-00004.gguf \
     --alias glm-5.3-flash \
@@ -21,7 +26,7 @@ ExecStart=@GLM_DIR@/runtime/llama-server \
     --flash-attn on --cache-type-k q8_0 --cache-type-v q8_0 \
     --load-mode none --cache-ram 512 \
     --spec-type ${GLM_SPEC_TYPE} --spec-draft-n-max ${GLM_DRAFT_MAX} --spec-draft-p-min 0.75 \
-    --jinja --reasoning-effort low \
+    --jinja --chat-template-file /run/glm53/chat-template.jinja --reasoning-effort low \
     --temp 1.0 --top-p 0.95 --top-k 0 --min-p 0 \
     --host ${GLM_HOST} --port ${GLM_PORT} \
     --api-key-file @GLM_DIR@/api-key \

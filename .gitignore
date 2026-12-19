@@ -38,3 +38,6 @@ logs/
 
 # Local VS Code MCP configuration (tailnet host names)
 .vscode/mcp.json
+
+# Generated Pi skill catalog (node names and module versions of a local cluster)
+docs/pi-skills/vanta-modules/references/

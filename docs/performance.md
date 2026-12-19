@@ -45,4 +45,63 @@ Rerunning setup keeps your edits, except that it sets `GLM_HOST` and `GLM_PORT`.
 - `GLM_SPEC_TYPE=none` disables MTP. It saves about 4.2 GiB, but decode is about 27% slower.
 - `GLM_DRAFT_MAX=3` was the measured optimum; n=2 is slightly better at depth.
 - `GLM_CTX=524288` was validated without MTP (GTT 102.5 GiB), but not with MTP.
+- `GLM_EFFORT_MARKER` places GLM's reasoning effort marker: `start` (the model's own
+  template, default) or `turn` (see below).
 - Historical reference numbers are not a performance guarantee for this release.
+
+## Reasoning effort marker and prompt cache
+
+llama-server keeps the computed prompt (its KV cache) and reuses it for the longest common
+prefix of the next request. Each cached token depends on every token before it, so a
+change near the start invalidates everything after it. GLM's own chat template opens the
+prompt with the effort, `<|system|>Reasoning Effort: Low|High|Max`, followed by the
+tools, the system prompt and the conversation. When the router picks another effort for
+the next user turn, the prompt differs from the fourth token on, and llama-server
+processes the whole conversation again: about 8-10 minutes at 77K tokens, where a cache
+hit starts in seconds. Requests with the same effort as the previous one, such as an
+agent's tool steps within one turn, keep the cache.
+
+`GLM_EFFORT_MARKER=turn` keeps per-request effort without that cost:
+
+1. Before llama-server starts, [`chat-template.py`](../chat-template.py) reads the template
+   from the model file and writes `/run/glm53/chat-template.jinja` with the marker after
+   the request's last user message instead of at the start. If the template does not
+   have the expected form (for example after a model update), it writes the model's
+   template unchanged and logs a warning.
+2. The request normalizer sees the turn template in llama-server's `/props` and gives
+   every earlier turn the marker of the effort it ran with. The router decides from the
+   user messages up to a turn, so the normalizer recomputes that decision with the
+   router's routing preview (about 35 ms once per turn, then cached in memory) and maps it
+   to an effort with the router's configuration. Nothing is stored; after a restart the
+   decisions are recomputed. The router itself still sees and routes only the new turn.
+
+Each request then extends the previous one: rendering a four-request agent conversation
+with efforts high, high, low and max through the real template and normalizer, every
+prompt was a prefix of the next, while the start template shared only the first 40
+characters after an effort change. Measured on the raw completion API with an agent
+system prompt of 4.7K tokens:
+
+| Second turn after a High turn | Start marker | Marker after the user message, kept per turn |
+|---|---|---|
+| Low effort: tokens reused / processed | 0 / 4,917 (22.5 s) | 4,842 / 22 (0.5 s) |
+| Max effort in a third turn | – | 4,876 / 20 (0.5 s) |
+
+Effort still steered reasoning with the marker after the user message: with the agent
+system prompt, low, high and max produced 154, 203 and 384 reasoning tokens for the same
+problem (single runs, temperature 0). The model was trained with the marker at the start,
+so validate answer quality with [`bench/plans/effort-marker.txt`](../bench/plans/effort-marker.txt)
+before keeping `turn` (see [Benchmarks](benchmarks.md#effort-marker-validation)).
+
+- Requests on `/direct/v1` bypass the normalizer: their last turn gets the marker from
+  the template, earlier turns none. A multi-turn `/direct` conversation then reprocesses
+  about one micro-batch (`GLM_UBATCH`, 1,024 tokens) per request, still far less than a
+  full prompt. Single requests, such as the benchmarks, are unaffected.
+- The first request of each conversation after switching modes or restarting llama-server
+  processes its prompt once, as before.
+- To switch, set the value in `server.env` and run `sudo -A systemctl restart glm53`; the
+  normalizer follows within a minute. `journalctl -u glm53 | grep 'Chat template'` shows
+  the active position, and the normalizer logs `effort-markers` lines with the number of
+  markers added (`docker compose --env-file gateway.env logs request-normalizer`).
+- `glm53` allows two starts in ten minutes. After quick successive switches, systemd
+  refuses the next start ("start of the service was attempted too often"); run
+  `sudo -A systemctl reset-failed glm53` and start it again.

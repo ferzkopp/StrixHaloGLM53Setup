@@ -25,7 +25,7 @@ set -euo pipefail
 ROOT=$(cd "$(dirname "$0")" && pwd)
 ARCHIVE=app-b13042-mix-589382b-linux-x64-rocm-gfx1151.tar.gz
 SHA256=d5f5032b877438015d6ece84cad99c53dc62c2921bdd5d43b4498a8e95a5bc62
-SERVING_FILES=(check-ready.py check-endpoint.py download-model.py install-services.sh
+SERVING_FILES=(check-ready.py check-endpoint.py download-model.py install-services.sh chat-template.py
   glm53.service glm53-download.service glm53-gateway.service)
 GATEWAY_FILES=(compose.yaml traefik-dynamic.yaml otelcol.yaml chat-archiver.py request-normalizer.py
   key-injector.py prometheus.yaml loki.yaml alloy.alloy gpu-exporter.py)

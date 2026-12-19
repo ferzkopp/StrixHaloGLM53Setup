@@ -1,6 +1,6 @@
 ---
 name: vanta-monitor
-description: Check the local VantaMCPd monitor, node inventory and reachability, module availability, jobs and recent cluster failures through the Vanta HTTP monitor and MCP tools. Use for read-only cluster health checks.
+description: Check the local VantaMCPd monitor, node inventory and reachability, module availability, jobs and recent cluster failures through the Vanta HTTP monitor and MCP tools. Use for read-only cluster health checks, not for research, computation or other module work (use vanta-modules for those).
 ---
 
 # Vanta monitoring
@@ -47,8 +47,10 @@ The dashboard is `$base/vanta/`; Vanta's Grafana audit dashboard is
 ## Use Vanta MCP for live detail
 
 The Pi MCP server is `vanta-http`; its tools are named
-`mcp__vanta_http__<tool-name>`. With deferred exposure, use `tool_search` to discover
-the exact tools and argument schemas before calling them. Do not invent schemas.
+`mcp__vanta_http__<tool-name>`. With the recommended configuration in `docs/pi.md`,
+`cluster_list_nodes`, `cluster_status`, `cluster_monitor`, `cluster_list_jobs`,
+`cluster_get_job` and `cluster_get_job_log` are declared from the start. Use
+`tool_search` only for other tools, and do not invent schemas.
 
 1. Discover and call `cluster_list_nodes` first for valid targets and inventory.
 2. Discover `cluster_monitor` if the user wants the dashboard URL/status. If its URL

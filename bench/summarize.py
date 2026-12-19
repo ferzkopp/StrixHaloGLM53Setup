@@ -30,11 +30,12 @@ for info in list_eval_logs(str(logdir)):
     name = log.eval.task.split("/")[-1]
     if name == "bfcl":
         name += "_multi" if "multi_turn" in str(log.eval.task_args.get("categories")) else "_single"
-    rows.append((name, log.status, f"{done}/{total}", truncated, errors,
+    effort = getattr(log.eval.model_generate_config, "reasoning_effort", None) or "-"
+    rows.append((name, effort, log.status, f"{done}/{total}", truncated, errors,
                  minutes, in_tokens, out_tokens, "; ".join(metrics[:6]) or "-"))
 
 print(f"# Results: {logdir.name}\n")
-print("| task | status | samples | truncated | errors | min | input tok | output tok | metrics |")
-print("|---|---|---|---|---|---|---|---|---|")
+print("| task | effort | status | samples | truncated | errors | min | input tok | output tok | metrics |")
+print("|---|---|---|---|---|---|---|---|---|---|")
 for r in sorted(rows):
     print("| " + " | ".join(str(x) for x in r) + " |")
