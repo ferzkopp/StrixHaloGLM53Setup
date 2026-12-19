@@ -70,6 +70,16 @@ item, so it measures the marker position alone.
 
 ```bash
 ./bench/setup.sh                                   # once, if bench/inspect_evals is missing
+./bench/effort-marker-ab.sh                        # both runs, about 17 h
+journalctl -u glm53-effort-ab -f
+```
+
+[`effort-marker-ab.sh`](../bench/effort-marker-ab.sh) runs the plan with `start`, switches
+`server.env` to `turn` and restarts `glm53`, runs it again, and finally restores the
+original value. It writes `bench/logs/marker-start-<stamp>/` and
+`bench/logs/marker-turn-<stamp>/`. To run the steps by hand instead:
+
+```bash
 grep GLM_EFFORT_MARKER /data/glm53/server.env      # start (your install directory)
 RUN_ID=marker-start ./bench/launch.sh plan plans/effort-marker.txt
 # after it finishes:
@@ -79,8 +89,8 @@ journalctl -u glm53 | grep 'Chat template'           # "after the last user mess
 RUN_ID=marker-turn ./bench/launch.sh plan plans/effort-marker.txt
 ```
 
-Compare `bench/logs/marker-start/summary.md` with `bench/logs/marker-turn/summary.md`,
-row by row (the `effort` column separates the levels of one test):
+Compare the two `summary.md` files row by row (the `effort` column separates the levels
+of one test):
 
 - **Effort still works:** output tokens rise from low to high (and to max for GPQA) in
   the turn run, by ratios similar to the start run.
