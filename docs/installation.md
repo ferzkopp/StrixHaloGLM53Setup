@@ -101,8 +101,7 @@ the gateway always serves the Tailscale address and localhost only.
    `ca-certificates`, `curl`, `git`, `python3` and `tar` through apt, and `docker.io` and
    `docker-compose-v2` unless Docker with the compose plugin is already installed.
 2. Copies the serving files (`check-ready.py`, `check-endpoint.py`, `download-model.py`,
-   `chat-template.py`, `install-services.sh`, the unit templates, `server.env` and the
-   `gateway/` files) into
+   `install-services.sh`, the unit templates, `server.env` and the `gateway/` files) into
    the install directory. It records that directory in the clone's `install-dir` file,
    which the benchmark scripts read.
 3. Downloads the pinned runtime, verifies its SHA256 and extracts it to `runtime/`.

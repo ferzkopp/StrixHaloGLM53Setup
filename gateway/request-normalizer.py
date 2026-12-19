@@ -5,11 +5,12 @@ GLM-5.3 has no image input, so chat images become text: an optional vision model
 (VISION_URL, VISION_MODEL, key in VISION_KEY_FILE) describes each image once, and the
 description replaces it in this and later requests of the conversation.
 
-With llama-server's turn effort template (GLM_EFFORT_MARKER=turn, see chat-template.py),
-GLM's reasoning effort marker follows the last user message instead of starting the
-prompt. Earlier turns then get the marker of the effort they ran with, recomputed through
-the router's routing preview, so the prompt only grows and llama-server keeps its prompt
-cache when the router picks another effort.
+GLM's chat template opens the prompt with the reasoning effort, so a different effort
+than in the previous request makes llama-server process the whole conversation again.
+The normalizer therefore sends the highest effort of the conversation's earlier turns
+as request metadata (glm_effort_floor), recomputed through the router's routing
+preview; the router's decisions never go below it, so effort only rises within a
+conversation and changes at most twice (low, high, max).
 """
 import hashlib
 import http.client
@@ -75,11 +76,9 @@ DESCRIBE_PROMPT = (
 # Qwen3.5's recommended non-thinking sampling; greedy decoding loops on dense screenshots.
 DESCRIBE_SAMPLING = {"temperature": 0.7, "top_p": 0.8, "top_k": 20, "presence_penalty": 1.5}
 ROUTER_API = ("127.0.0.1", 8898)
-LLAMA_SERVER = ("127.0.0.1", int(os.environ.get("GLM_PORT") or 8001))
-MODEL_KEY_FILE = os.environ.get("MODEL_KEY_FILE", "/run/secrets/api-key")
-# chat-template.py puts this comment into the turn effort template.
-TURN_EFFORT_SENTINEL = "glm53-effort-marker: turn"
-TEMPLATE_CHECK_SECONDS = 60
+# Request metadata the router's effort-floor-* signals read (router-config.yaml).
+EFFORT_FLOOR_KEY = "glm_effort_floor"
+EFFORT_RANK = {"low": 0, "high": 1, "max": 2}
 EFFORT_CACHE_ENTRIES = 4096
 EFFORT_LOOKUP_SECONDS = 15
 EFFORT_TIMEOUT = 10
@@ -226,20 +225,12 @@ class ImageDescriber:
 DESCRIBER = ImageDescriber()
 
 
-def effort_marker(effort):
-    # Same text as the turn effort template renders after the last user message.
-    return f"Reasoning Effort: {effort.capitalize()}"
-
-
-def call_json(address, method, path, body=None, headers=None):
+def call_json(address, method, path, body=None):
     connection = http.client.HTTPConnection(*address, timeout=EFFORT_TIMEOUT)
     try:
-        request_headers = dict(headers or {})
-        data = None
-        if body is not None:
-            data = json.dumps(body).encode()
-            request_headers["Content-Type"] = "application/json"
-        connection.request(method, path, body=data, headers=request_headers)
+        data = None if body is None else json.dumps(body).encode()
+        headers = {} if body is None else {"Content-Type": "application/json"}
+        connection.request(method, path, body=data, headers=headers)
         response = connection.getresponse()
         payload = response.read(MAX_BODY + 1)
         if response.status != 200:
@@ -249,38 +240,20 @@ def call_json(address, method, path, body=None, headers=None):
         connection.close()
 
 
-class EffortHistory:
-    """Marks each earlier turn with the reasoning effort the router chose for it.
+class EffortFloor:
+    """The highest reasoning effort of a conversation's earlier turns.
 
-    The router decides from the user messages up to a turn, so the routing preview
-    recomputes past decisions without stored state; results are cached per turn.
+    GLM's chat template opens the prompt with the effort, so a lower effort than in an
+    earlier turn would make llama-server process the whole conversation again. The
+    router decides from the user messages up to a turn, so its routing preview recomputes
+    earlier decisions without stored state; results are cached per turn.
     """
 
     def __init__(self):
         self.lock = threading.Lock()
-        self.checked = None
-        self.enabled = False
         self.efforts = OrderedDict()
         self.config_hash = None
         self.decisions = {}
-
-    def turn_effort_template(self):
-        """Whether llama-server runs the turn effort template (checked once a minute)."""
-        now = time.monotonic()
-        with self.lock:
-            if self.checked is not None and now - self.checked < TEMPLATE_CHECK_SECONDS:
-                return self.enabled
-            self.checked = now
-        try:
-            with open(MODEL_KEY_FILE, encoding="utf-8") as handle:
-                key = handle.read().strip()
-            props = call_json(LLAMA_SERVER, "GET", "/props", headers={"Authorization": f"Bearer {key}"})
-            enabled = TURN_EFFORT_SENTINEL in str(props.get("chat_template", ""))
-        except (OSError, http.client.HTTPException, ValueError, AttributeError):
-            enabled = False
-        with self.lock:
-            self.enabled = enabled
-        return enabled
 
     def load_decisions(self, config_hash):
         config = call_json(ROUTER_API, "GET", "/api/v1/config")
@@ -297,6 +270,7 @@ class EffortHistory:
             self.decisions, self.config_hash = decisions, config_hash
 
     def lookup(self, user_messages):
+        # Without metadata, the preview returns the turn's own decision, not a floored one.
         preview = call_json(ROUTER_API, "POST", "/api/v1/routing/preview",
                             {"model": "vllm-sr/auto", "messages": user_messages})
         with self.lock:
@@ -306,30 +280,29 @@ class EffortHistory:
         with self.lock:
             return self.decisions.get((preview.get("recipe"), preview.get("routing_decision")))
 
-    def apply(self, payload):
-        """Insert past turns' markers; return (indices of the marked user messages, previews)."""
-        messages = payload.get("messages") if isinstance(payload, dict) else None
-        if not isinstance(messages, list):
-            return [], 0
-        # A turn's marker followed its last user message, the one before its first answer.
-        users, turn_ends, last_user = [], set(), None
+    def floor(self, messages):
+        """Return (floor effort or None, earlier turns, routing previews made)."""
+        # A turn ends with its last user message before an assistant message; the
+        # request's own last user message is the current turn, which the router decides.
+        users, ends, last_user = [], [], None
         for index, message in enumerate(messages):
             role = message.get("role") if isinstance(message, dict) else None
             if role == "user":
                 users.append(index)
                 last_user = index
-            elif role == "assistant" and last_user is not None:
-                turn_ends.add(last_user)
-        # The template marks the request's last user message itself.
-        turn_ends.discard(users[-1] if users else None)
-        if not turn_ends or not self.turn_effort_template():
-            return [], 0
-        final = max(turn_ends)
+            elif role == "assistant" and last_user is not None and last_user not in ends:
+                ends.append(last_user)
+        if users and ends and ends[-1] == users[-1]:
+            ends.pop()
+        best, previews = None, 0
+        if not ends:
+            return best, 0, previews
         digest = hashlib.sha256()
-        routed, marked, previews = [], [], 0
+        routed = []
         deadline = time.monotonic() + EFFORT_LOOKUP_SECONDS
+        turn_ends = set(ends)
         for index in users:
-            if index > final:
+            if index > ends[-1] or best == "max":
                 break
             content = messages[index].get("content")
             routed.append({"role": "user", "content": content})
@@ -356,13 +329,12 @@ class EffortHistory:
                     self.efforts[key] = effort
                     while len(self.efforts) > EFFORT_CACHE_ENTRIES:
                         self.efforts.popitem(last=False)
-            marked.append((index, effort_marker(effort)))
-        for index, marker in reversed(marked):
-            messages.insert(index + 1, {"role": "system", "content": marker})
-        return [index for index, _ in marked], previews
+            if best is None or EFFORT_RANK[effort] > EFFORT_RANK[best]:
+                best = effort
+        return best, len(ends), previews
 
 
-EFFORTS = EffortHistory()
+EFFORTS = EffortFloor()
 
 
 class CompatibilityAdapter:
@@ -372,19 +344,27 @@ class CompatibilityAdapter:
         self.retries = 0
         self.metadata_keys = []
         self.images = 0
-        self.markers = 0
+        self.floor_changed = False
 
-    def mark_efforts(self, history):
-        """Add past turns' effort markers; returns the number of routing previews."""
-        marked, previews = history.apply(self.payload)
-        if marked:
-            # Recorded paths refer to the messages before the markers were inserted.
-            for field in self.fields:
-                path = field["path"]
-                if len(path) > 1 and path[0] == "messages" and isinstance(path[1], int):
-                    path[1] += sum(index < path[1] for index in marked)
-            self.markers = len(marked)
-        return previews
+    def apply_effort_floor(self, floors):
+        """Set the effort floor metadata; returns (floor, earlier turns, previews)."""
+        if not isinstance(self.payload, dict) or not isinstance(self.payload.get("messages"), list):
+            return None, 0, 0
+        metadata = self.payload.get("metadata")
+        if metadata is not None and not isinstance(metadata, dict):
+            return None, 0, 0
+        floor, turns, previews = floors.floor(self.payload["messages"])
+        metadata = dict(metadata or {})
+        # Only the gateway sets the floor; a client value is replaced.
+        changed = metadata.pop(EFFORT_FLOOR_KEY, None) is not None
+        if floor in ("high", "max"):
+            metadata[EFFORT_FLOOR_KEY] = floor
+            changed = True
+        if changed:
+            if metadata or "metadata" in self.payload:
+                self.payload["metadata"] = metadata
+            self.floor_changed = True
+        return floor, turns, previews
 
     def context_message(self, path):
         messages = self.payload.get("messages")
@@ -575,7 +555,7 @@ class CompatibilityAdapter:
         self.metadata_keys = keys
 
     def encode(self, original):
-        if not self.fields and not self.markers:
+        if not self.fields and not self.floor_changed:
             return original
         try:
             if self.fields:
@@ -707,11 +687,11 @@ class Handler(BaseHTTPRequestHandler):
         self.adapter.normalize_known()
         self.adapter.describe_images(DESCRIBER, self.log_image)
         started = time.monotonic()
-        previews = self.adapter.mark_efforts(EFFORTS)
-        if self.adapter.markers or previews:
-            record = {"request_id": self.request_id, "markers": self.adapter.markers, "previews": previews,
-                      "duration_ms": round((time.monotonic() - started) * 1000)}
-            print(f"normalizer: effort-markers {json.dumps(record)}", file=sys.stderr, flush=True)
+        floor, turns, previews = self.adapter.apply_effort_floor(EFFORTS)
+        if turns:
+            record = {"request_id": self.request_id, "floor": floor, "earlier_turns": turns,
+                      "previews": previews, "duration_ms": round((time.monotonic() - started) * 1000)}
+            print(f"normalizer: effort-floor {json.dumps(record)}", file=sys.stderr, flush=True)
         return self.adapter.encode(body)
 
     def log_image(self, **details):

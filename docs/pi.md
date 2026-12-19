@@ -242,10 +242,9 @@ prefills the static part of the prompt while you type. The footer shows
 - Measured: the first prompt after a warm-up evaluated 26 new tokens (0.6 s) instead of
   about 6,050 (28 s).
 - The warm-up uses the same route as real requests, and its placeholder is routed to
-  reasoning effort `high`. With the model's own template (`GLM_EFFORT_MARKER=start`),
-  GLM renders the effort first, so the warm-up helps only when the first prompt is also
-  routed to `high`. With `GLM_EFFORT_MARKER=turn`, the effort follows the user message
-  and the warm-up helps whatever effort the first prompt gets.
+  reasoning effort `high`. GLM renders the effort first, so the warm-up helps only when
+  the first prompt is also routed to `high`; prompts routed to `low` or `max` prefill as
+  before.
 - Submitting a prompt aborts the warm-up, so it never delays the request; tokens
   already processed stay cached.
 - It runs only for the `strix-halo` provider and only in interactive sessions (not with
@@ -262,17 +261,18 @@ seconds. Two things change the start of the prompt and force a full prefill:
 
 | Cause | Why | Mitigation |
 |---|---|---|
-| The router picks a different effort than for the previous user turn | GLM's chat template begins with `<|system|>Reasoning Effort: Low/High/Max`, followed by the tools and the system prompt | Server-side: `GLM_EFFORT_MARKER=turn` ([Performance](performance.md#reasoning-effort-marker-and-prompt-cache)) |
+| The effort rises in a later turn (low to high, high to max) | GLM's chat template begins with `<|system|>Reasoning Effort: Low/High/Max`, followed by the tools and the system prompt | The gateway lets effort only rise within a conversation, so this happens at most twice ([Performance](performance.md#reasoning-effort-and-prompt-cache)) |
 | Pi adds tool declarations mid-session (`tool_search`) or folds a prompt update into the leading system message | Tools and the system prompt are rendered near the start of the prompt | Direct core tools (section 3) and `supportsMidConvoSystemMessages` (section 1) |
 
-Example from one session: high → low effort after a two-hour break reprocessed about 77K
-tokens (stopped after 520 s), while the same question in a new session took about a
-minute. Turns with an unchanged effort reused the cache (`f_keep = 1.000` in the
-llama-server log). `default-low-effort`, `medium-high-effort` and `hard-max-effort`
+Example from one session (before the effort floor): high → low effort after a two-hour
+break reprocessed about 77K tokens (stopped after 520 s), while the same question in a new
+session took about a minute. With the floor, that question would have run at high and
+reused the cache. `default-low-effort`, `medium-high-effort` and `hard-max-effort`
 lines in the **GLM-5.3 on Strix Halo** dashboard's routing log show the decisions.
 
-- For long sessions, start a new session for an unrelated quick question (it gets its
-  own short prompt), or keep related questions in one session.
+- A session that has reached `max` answers even easy questions at max. Start a new
+  session for an unrelated quick question (it gets its own short prompt and effort), or
+  keep related questions in one session.
 - `/compact` shortens a long session, which lowers the cost of any later prefill.
 - llama-server has one slot (`--parallel 1`). Two clients in use at the same time (two
   Pi sessions, or Pi and VS Code) take turns in the slot, and each switch prefills the
@@ -282,9 +282,6 @@ lines in the **GLM-5.3 on Strix Halo** dashboard's routing log show the decision
   77K tokens), so states are skipped (`prompt state size … exceeds cache size limit`
   in the log). A larger value trades host RAM, which the gateway also needs (see
   [Performance](performance.md)), for fewer full prefills.
-- With `GLM_EFFORT_MARKER=turn` on the server, the effort marker follows each user
-  message instead of opening the prompt, so effort changes keep the cache; see
-  [Reasoning effort marker and prompt cache](performance.md#reasoning-effort-marker-and-prompt-cache).
 
 ## 6. Refresh after Vanta, skill or Pi changes
 

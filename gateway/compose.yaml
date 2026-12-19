@@ -56,14 +56,12 @@ services:
     read_only: true
     command: ["python3", "-u", "/app/request-normalizer.py"]
     # Optional vision model that describes chat images; empty values turn images into notes.
-    # The model key lets it read llama-server's chat template (turn effort markers).
     environment:
       VISION_URL: ${VISION_URL:-}
       VISION_MODEL: ${VISION_MODEL:-}
     volumes:
       - ./request-normalizer.py:/app/request-normalizer.py:ro
       - ${VISION_KEY_FILE:-/dev/null}:/run/secrets/vision-api-key:ro
-      - ${GLM_DIR}/api-key:/run/secrets/api-key:ro
     mem_limit: 256m
     depends_on: [semantic-router]
     restart: unless-stopped

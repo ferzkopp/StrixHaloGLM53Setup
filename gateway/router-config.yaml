@@ -76,6 +76,18 @@ recipes:
         - name: difficulty
           description: Requests that need multi-step reasoning or careful synthesis.
           labels: [easy, medium, hard]
+      # The request normalizer sets glm_effort_floor to the highest effort of the
+      # conversation's earlier turns, so effort only rises within a conversation and
+      # llama-server keeps its prompt cache (GLM's template opens with the effort).
+      metadata:
+        - name: effort-floor-high
+          key: glm_effort_floor
+          predicate:
+            equals: high
+        - name: effort-floor-max
+          key: glm_effort_floor
+          predicate:
+            equals: max
       # For the vision placeholder:
       # input_modality:
       #   - name: image_input
@@ -83,30 +95,36 @@ recipes:
     decisions:
       # GLM-5.3 knows reasoning effort low, high and max (its chat template turns any
       # other value into max). Max can reason for many minutes at about 22 tokens/s.
+      # The highest-priority match wins, so the effort is the higher of this turn's
+      # complexity and the conversation's floor.
       - name: hard-max-effort
-        description: Hard requests run GLM at reasoning effort max.
+        description: Hard requests, and conversations that already ran at max, run GLM at reasoning effort max.
         priority: 200
         rules:
-          operator: AND
+          operator: OR
           on_unknown: no_match
           conditions:
             - type: complexity
               name: difficulty
               label: hard
+            - type: metadata
+              name: effort-floor-max
         modelRefs:
           - model: glm53-strix
             use_reasoning: true
             reasoning_effort: max
       - name: medium-high-effort
-        description: Medium requests (most coding-agent tasks) run GLM at reasoning effort high.
+        description: Medium requests (most coding-agent tasks), and conversations that already ran at high, run GLM at reasoning effort high.
         priority: 100
         rules:
-          operator: AND
+          operator: OR
           on_unknown: no_match
           conditions:
             - type: complexity
               name: difficulty
               label: medium
+            - type: metadata
+              name: effort-floor-high
         modelRefs:
           - model: glm53-strix
             use_reasoning: true

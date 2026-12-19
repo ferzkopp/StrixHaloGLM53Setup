@@ -45,63 +45,64 @@ Rerunning setup keeps your edits, except that it sets `GLM_HOST` and `GLM_PORT`.
 - `GLM_SPEC_TYPE=none` disables MTP. It saves about 4.2 GiB, but decode is about 27% slower.
 - `GLM_DRAFT_MAX=3` was the measured optimum; n=2 is slightly better at depth.
 - `GLM_CTX=524288` was validated without MTP (GTT 102.5 GiB), but not with MTP.
-- `GLM_EFFORT_MARKER` places GLM's reasoning effort marker: `start` (the model's own
-  template, default) or `turn` (see below).
 - Historical reference numbers are not a performance guarantee for this release.
 
-## Reasoning effort marker and prompt cache
+## Reasoning effort and prompt cache
 
 llama-server keeps the computed prompt (its KV cache) and reuses it for the longest common
 prefix of the next request. Each cached token depends on every token before it, so a
-change near the start invalidates everything after it. GLM's own chat template opens the
+change near the start invalidates everything after it. GLM's chat template opens the
 prompt with the effort, `<|system|>Reasoning Effort: Low|High|Max`, followed by the
-tools, the system prompt and the conversation. When the router picks another effort for
-the next user turn, the prompt differs from the fourth token on, and llama-server
-processes the whole conversation again: about 8-10 minutes at 77K tokens, where a cache
-hit starts in seconds. Requests with the same effort as the previous one, such as an
-agent's tool steps within one turn, keep the cache.
+tools, the system prompt and the conversation. A request with a different effort than
+the previous one therefore differs from the fourth token on, and llama-server processes
+the whole conversation again: about 8-10 minutes at 77K tokens, where a cache hit starts
+in seconds. Agent tool steps within one turn keep their turn's decision and the cache.
 
-`GLM_EFFORT_MARKER=turn` keeps per-request effort without that cost:
+The gateway therefore lets effort only rise within a conversation:
 
-1. Before llama-server starts, [`chat-template.py`](../chat-template.py) reads the template
-   from the model file and writes `/run/glm53/chat-template.jinja` with the marker after
-   the request's last user message instead of at the start. If the template does not
-   have the expected form (for example after a model update), it writes the model's
-   template unchanged and logs a warning.
-2. The request normalizer sees the turn template in llama-server's `/props` and gives
-   every earlier turn the marker of the effort it ran with. The router decides from the
-   user messages up to a turn, so the normalizer recomputes that decision with the
-   router's routing preview (about 35 ms once per turn, then cached in memory) and maps it
-   to an effort with the router's configuration. Nothing is stored; after a restart the
-   decisions are recomputed. The router itself still sees and routes only the new turn.
+1. The request normalizer computes the highest effort of the conversation's earlier
+   turns. The router decides from the user messages up to a turn, so the normalizer
+   recomputes each earlier decision with the router's routing preview (about 35 ms once
+   per turn, then cached in memory; it stops at the first `max`). Nothing is stored;
+   after a restart the decisions are recomputed.
+2. It sends that effort as request metadata `glm_effort_floor` (`high` or `max`; none for
+   `low`, and a client-supplied value is replaced).
+3. The router's `metadata` signals match the floor, and `hard-max-effort` and
+   `medium-high-effort` match *their complexity label or their floor*. The higher-priority
+   decision wins, so a request runs at the higher of its own decision and the floor.
 
-Each request then extends the previous one: rendering a four-request agent conversation
-with efforts high, high, low and max through the real template and normalizer, every
-prompt was a prefix of the next, while the start template shared only the first 40
-characters after an effort change. Measured on the raw completion API with an agent
-system prompt of 4.7K tokens:
+A conversation that starts easy runs at low and upgrades at most twice (low to high, high
+to max), processing its prompt again only at those two points. A conversation that starts
+with a hard request stays at max. Measured through the gateway with an agent system
+prompt and tools of 6K tokens:
 
-| Second turn after a High turn | Start marker | Marker after the user message, kept per turn |
-|---|---|---|
-| Low effort: tokens reused / processed | 0 / 4,917 (22.5 s) | 4,842 / 22 (0.5 s) |
-| Max effort in a third turn | – | 4,876 / 20 (0.5 s) |
+| Turn | Own decision | Effort used | Tokens reused / prompt | Time |
+|---|---|---|---|---|
+| 1 | low | low | – (first request) | 29 s |
+| 2 | high | high (upgrade) | 0 / 6,094 | 36.6 s |
+| 3 | low | high (floor) | 6,242 / 6,261 | 1.3 s |
+| 4 | max | max (upgrade) | 0 / 6,295 | 33.6 s |
+| 5 | low | max (floor) | 6,362 / 6,379 | 1.0 s |
 
-Effort still steered reasoning with the marker after the user message: with the agent
-system prompt, low, high and max produced 154, 203 and 384 reasoning tokens for the same
-problem (single runs, temperature 0). The model was trained with the marker at the start,
-so validate answer quality with [`bench/plans/effort-marker.txt`](../bench/plans/effort-marker.txt)
-before keeping `turn` (see [Benchmarks](benchmarks.md#effort-marker-validation)).
+- The routing log and `x-vsr-selected-decision` show the decision that ran, including
+  floored ones. The normalizer logs one `effort-floor` line per multi-turn request with
+  the floor, the number of earlier turns and previews
+  (`docker compose --env-file gateway.env logs request-normalizer`).
+- If the routing preview is unavailable, requests run without a floor (as before).
+- Only `POST /v1/chat/completions` gets a floor. `/direct/v1` keeps the client's effort.
+- A conversation is identified by its messages, not by a session ID: an edited or
+  shortened history is a different conversation and gets its own floor.
 
-- Requests on `/direct/v1` bypass the normalizer: their last turn gets the marker from
-  the template, earlier turns none. A multi-turn `/direct` conversation then reprocesses
-  about one micro-batch (`GLM_UBATCH`, 1,024 tokens) per request, still far less than a
-  full prompt. Single requests, such as the benchmarks, are unaffected.
-- The first request of each conversation after switching modes or restarting llama-server
-  processes its prompt once, as before.
-- To switch, set the value in `server.env` and run `sudo -A systemctl restart glm53`; the
-  normalizer follows within a minute. `journalctl -u glm53 | grep 'Chat template'` shows
-  the active position, and the normalizer logs `effort-markers` lines with the number of
-  markers added (`docker compose --env-file gateway.env logs request-normalizer`).
-- `glm53` allows two starts in ten minutes. After quick successive switches, systemd
+### Rejected: effort marker after the user message
+
+Moving the marker from the start of the prompt to after the last user message (and
+giving each earlier turn its marker) kept the cache across every effort change, but the
+model largely stopped following the effort. On the same items (40-60 per test), mean
+output tokens from low to high changed by ×0.96 on IFEval (×1.44 with the marker at the
+start) and ×0.91 on HumanEval (×1.88), so low-effort answers became slower, and HumanEval
+at low dropped from 0.95 to 0.825. GLM was trained with the marker at the start; the
+template is left unchanged.
+
+- `glm53` allows two starts in ten minutes. After quick successive restarts, systemd
   refuses the next start ("start of the service was attempted too often"); run
   `sudo -A systemctl reset-failed glm53` and start it again.

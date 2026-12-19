@@ -9,11 +9,9 @@
 // the user types. The warm-up is aborted as soon as the user submits a prompt; llama-server keeps
 // the tokens it already processed.
 //
-// With the model's own template (GLM_EFFORT_MARKER=start on the server), GLM renders the
-// reasoning effort before everything else, so the warm-up only helps when the router picks
-// the same effort for the first real prompt. WARMUP_TEXT is routed to medium-high-effort
-// (reasoning effort high), the router's most common decision for agent work. With
-// GLM_EFFORT_MARKER=turn the effort follows the user message, so any effort benefits.
+// GLM renders the reasoning effort before everything else, so the warm-up only helps when the
+// router picks the same effort for the first real prompt. WARMUP_TEXT is routed to
+// medium-high-effort (reasoning effort high), the router's most common decision for agent work.
 
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";

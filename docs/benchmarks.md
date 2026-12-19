@@ -59,49 +59,12 @@ no new inference runs. Only aggregate summaries are included in `bench/logs/`,
 not samples, prompts, datasets or private adapter state. External scores are
 dated research in `bench/reference-scores.md`, not a current leaderboard.
 
-## Effort marker validation
+## Effort levels in summaries
 
-[`bench/plans/effort-marker.txt`](../bench/plans/effort-marker.txt) checks the turn effort
-template ([Reasoning effort marker and prompt cache](performance.md#reasoning-effort-marker-and-prompt-cache))
-against the model's own template on the same items: IFEval, BFCL single-turn, HumanEval
-and GPQA Diamond at low and high effort, and GPQA at max. It needs no judge model and takes
-up to about 8.5 hours per run. The benchmark calls llama-server directly with one prompt per
-item, so it measures the marker position alone.
-
-```bash
-./bench/setup.sh                                   # once, if bench/inspect_evals is missing
-./bench/effort-marker-ab.sh                        # both runs, about 17 h
-journalctl -u glm53-effort-ab -f
-```
-
-[`effort-marker-ab.sh`](../bench/effort-marker-ab.sh) runs the plan with `start`, switches
-`server.env` to `turn` and restarts `glm53`, runs it again, and finally restores the
-original value. It writes `bench/logs/marker-start-<stamp>/` and
-`bench/logs/marker-turn-<stamp>/`. To run the steps by hand instead:
-
-```bash
-grep GLM_EFFORT_MARKER /data/glm53/server.env      # start (your install directory)
-RUN_ID=marker-start ./bench/launch.sh plan plans/effort-marker.txt
-# after it finishes:
-sed -i 's/^GLM_EFFORT_MARKER=.*/GLM_EFFORT_MARKER=turn/' /data/glm53/server.env
-sudo -A systemctl restart glm53
-journalctl -u glm53 | grep 'Chat template'           # "after the last user message"
-RUN_ID=marker-turn ./bench/launch.sh plan plans/effort-marker.txt
-```
-
-Compare the two `summary.md` files row by row (the `effort` column separates the levels
-of one test):
-
-- **Effort still works:** output tokens rise from low to high (and to max for GPQA) in
-  the turn run, by ratios similar to the start run.
-- **Quality holds:** each score is within sampling noise of the start run. With 40-60
-  items, a difference below about 0.10 is noise; repeat a test on more items before
-  concluding from a larger one.
-- **No new failures:** truncated and errored counts do not rise, and BFCL (tool calls)
-  is unchanged.
-
-Keep `turn` if all three hold. Otherwise set `GLM_EFFORT_MARKER=start` again and restart
-`glm53`. Avoid other model traffic during the runs: the server has one slot.
+`bench/summarize.py` lists the `reasoning_effort` of each log in an `effort` column, so
+runs that repeat a test at several efforts can be compared row by row. The rejected
+effort marker experiment in [Performance](performance.md#rejected-effort-marker-after-the-user-message)
+used such runs.
 
 ## Results
 

@@ -194,7 +194,7 @@ ROUTER_CONFIG = {"recipes": [{"name": "glm", "decisions": [
 
 
 class FakeEffortServices(BaseHTTPRequestHandler):
-    """llama-server /props and the router's management API (config and routing preview)."""
+    """The router's management API: configuration and routing preview."""
     protocol_version = "HTTP/1.1"
 
     def log_message(self, fmt, *args):
@@ -210,12 +210,7 @@ class FakeEffortServices(BaseHTTPRequestHandler):
 
     def do_GET(self):
         self.server.calls.append(("GET", self.path, None))
-        if self.path == "/props":
-            if self.headers.get("Authorization") != "Bearer model-key":
-                self.send_json(401, {"error": "unauthorized"})
-            else:
-                self.send_json(200, {"chat_template": self.server.template})
-        elif self.path == "/api/v1/config":
+        if self.path == "/api/v1/config":
             self.send_json(200, ROUTER_CONFIG)
         else:
             self.send_json(404, {})
@@ -244,11 +239,11 @@ class NormalizerTests(unittest.TestCase):
         cls.router.stream_finished = threading.Event()
         cls.upstream_patch = patch.object(normalizer, "UPSTREAM", cls.router.server_address)
         cls.upstream_patch.start()
-        # No llama-server: turn effort markers stay off unless a test enables them.
+        # No router management API: no effort floor unless a test provides one.
         unused = socket.socket()
         unused.bind(("127.0.0.1", 0))
-        cls.efforts_patches = [patch.object(normalizer, "LLAMA_SERVER", unused.getsockname()),
-                               patch.object(normalizer, "EFFORTS", normalizer.EffortHistory())]
+        cls.efforts_patches = [patch.object(normalizer, "ROUTER_API", unused.getsockname()),
+                               patch.object(normalizer, "EFFORTS", normalizer.EffortFloor())]
         unused.close()
         for patcher in cls.efforts_patches:
             patcher.start()
@@ -684,20 +679,15 @@ class NormalizerTests(unittest.TestCase):
         self.assertIn("more than 1 new images", parts[2]["text"])
         self.assertEqual(len(vision.calls), 1)
 
-    def effort_services(self, template="{# glm53-effort-marker: turn #}", preview_status=200):
+    def effort_services(self, preview_status=200):
         server = ThreadingHTTPServer(("127.0.0.1", 0), FakeEffortServices)
-        server.calls, server.template, server.preview_status = [], template, preview_status
+        server.calls, server.preview_status = [], preview_status
         thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
         thread.start()
         self.addCleanup(thread.join)
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
-        directory = tempfile.TemporaryDirectory()
-        self.addCleanup(directory.cleanup)
-        key = Path(directory.name, "api-key")
-        key.write_text("model-key\n")
-        for name, value in (("LLAMA_SERVER", server.server_address), ("ROUTER_API", server.server_address),
-                            ("MODEL_KEY_FILE", str(key)), ("EFFORTS", normalizer.EffortHistory())):
+        for name, value in (("ROUTER_API", server.server_address), ("EFFORTS", normalizer.EffortFloor())):
             patcher = patch.object(normalizer, name, value)
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -705,60 +695,72 @@ class NormalizerTests(unittest.TestCase):
 
     CONVERSATION = [
         {"role": "system", "content": "You are an agent."},
+        {"role": "user", "content": "Thanks. What is 2+2?"},
+        {"role": "assistant", "content": "4"},
         {"role": "user", "content": "Plan the refactoring."},
-        {"role": "system", "content": "Prompt update from the client."},
         {"role": "assistant", "content": "", "tool_calls": [
             {"id": "c1", "type": "function", "function": {"name": "read", "arguments": "{}"}}]},
         {"role": "tool", "tool_call_id": "c1", "content": "file contents"},
         {"role": "assistant", "content": "Here is the plan."},
-        {"role": "user", "content": "Thanks. What is 2+2?"},
+        {"role": "user", "content": "And what is 3+3?"},
         {"role": "user", "content": "<system_reminder>tools</system_reminder>"},
-        {"role": "assistant", "content": "4"},
-        {"role": "user", "content": "Now prove there are infinitely many primes."},
+        {"role": "assistant", "content": "6"},
+        {"role": "user", "content": "One more: 4+4?"},
     ]
 
-    def test_turn_template_marks_each_earlier_turn_with_its_effort(self):
+    def effort_log(self, log):
+        return json.loads(log.split("normalizer: effort-floor ", 1)[1].splitlines()[0])
+
+    def test_earlier_turns_set_the_conversation_effort_floor(self):
         services = self.effort_services()
-        body = json.dumps({"model": "glm-5.3-flash", "messages": self.CONVERSATION}).encode()
+        body = json.dumps({"model": "glm-5.3-flash", "messages": self.CONVERSATION,
+                           "metadata": {"glm_effort_floor": "max", "client": "kept"}}).encode()
         for attempt in range(2):
             with patch.object(normalizer.sys, "stderr", new_callable=io.StringIO) as log:
                 status, _, _ = self.request(body=body)
             self.assertEqual(status, 200)
-            messages = self.forwarded()["messages"]
-            # Each marker follows the last user message before a turn's first answer;
-            # llama-server's template marks the final user message itself.
-            self.assertEqual(messages[:2] + messages[3:9] + messages[10:], self.CONVERSATION)
-            self.assertEqual(messages[2], {"role": "system", "content": "Reasoning Effort: High"})
-            self.assertEqual(messages[9], {"role": "system", "content": "Reasoning Effort: Low"})
-            record = json.loads(log.getvalue().split("normalizer: effort-markers ", 1)[1].splitlines()[0])
-            self.assertEqual((record["markers"], record["previews"]), (2, 2 if attempt == 0 else 0))
-        previews = [body for method, path, body in services.calls if path == "/api/v1/routing/preview"]
-        # Only user messages up to each turn are routed, so the decision matches the original one.
+            forwarded = self.forwarded()
+            self.assertEqual(forwarded["messages"], self.CONVERSATION)
+            # The planning turn ran at high; a client-supplied floor is replaced.
+            self.assertEqual(forwarded["metadata"], {"client": "kept", "glm_effort_floor": "high"})
+            record = self.effort_log(log.getvalue())
+            self.assertEqual((record["floor"], record["earlier_turns"], record["previews"]),
+                             ("high", 3, 3 if attempt == 0 else 0))
+        previews = [body for _, path, body in services.calls if path == "/api/v1/routing/preview"]
+        # Only user messages up to each earlier turn are routed, so each decision matches
+        # the one that turn got; the current turn is left to the router.
         self.assertEqual([[m["content"] for m in body["messages"]] for body in previews], [
-            ["Plan the refactoring."],
-            ["Plan the refactoring.", "Thanks. What is 2+2?", "<system_reminder>tools</system_reminder>"]])
-        self.assertEqual([path for _, path, _ in services.calls].count("/props"), 1)
+            ["Thanks. What is 2+2?"],
+            ["Thanks. What is 2+2?", "Plan the refactoring."],
+            ["Thanks. What is 2+2?", "Plan the refactoring.", "And what is 3+3?",
+             "<system_reminder>tools</system_reminder>"]])
+        self.assertTrue(all("metadata" not in body for body in previews))
         self.assertEqual([path for _, path, _ in services.calls].count("/api/v1/config"), 1)
 
-    def test_effort_markers_keep_compatibility_paths_and_single_turns_unchanged(self):
-        self.effort_services()
-        conversation = copy.deepcopy(self.CONVERSATION[:7])
-        conversation[5]["cot_summary"] = "reasoning"
-        self.request(body=json.dumps({"messages": conversation}).encode())
+    def test_max_floor_stops_lookups_and_combines_with_compatibility_metadata(self):
+        services = self.effort_services()
+        conversation = copy.deepcopy(self.CONVERSATION)
+        conversation[1]["content"] = "Prove that 2+2 is 4."
+        conversation[2]["cot_summary"] = "reasoning"
+        with patch.object(normalizer.sys, "stderr", new_callable=io.StringIO) as log:
+            self.request(body=json.dumps({"messages": conversation}).encode())
         forwarded = self.forwarded()
-        self.assertEqual(forwarded["messages"][6]["reasoning_content"], "reasoning")
-        field, = json.loads(forwarded["metadata"]["compatibility_adapter"])["fields"]
-        self.assertEqual(field["path"], ["messages", 6, "cot_summary"])
-        body = b'{"messages":[{"role":"user","content":"Plan it."},{"role":"assistant","content":"ok"}]}'
-        self.request(body=body)
-        self.assertEqual(self.router.requests.get(timeout=1)[3], body)
+        self.assertEqual(forwarded["metadata"]["glm_effort_floor"], "max")
+        self.assertEqual(forwarded["messages"][2]["reasoning_content"], "reasoning")
+        self.assertIn("compatibility_adapter", forwarded["metadata"])
+        self.assertEqual(self.effort_log(log.getvalue())["previews"], 1)
+        self.assertEqual(len([c for c in services.calls if c[1] == "/api/v1/routing/preview"]), 1)
 
-    def test_effort_markers_need_the_turn_template_and_the_router_api(self):
-        body = json.dumps({"messages": self.CONVERSATION}).encode()
-        for name, options in [("stock template", {"template": "{{ messages }}"}),
-                              ("preview failure", {"preview_status": 503})]:
+    def test_low_floor_single_turns_and_router_failures_leave_the_body_unchanged(self):
+        cases = [
+            ("low earlier turns", {}, self.CONVERSATION[:3] + [{"role": "user", "content": "Plan it."}]),
+            ("single turn", {}, self.CONVERSATION[3:7]),
+            ("preview failure", {"preview_status": 503}, self.CONVERSATION),
+        ]
+        for name, options, messages in cases:
             with self.subTest(name):
                 self.effort_services(**options)
+                body = json.dumps({"messages": messages}).encode()
                 status, _, _ = self.request(body=body)
                 self.assertEqual(status, 200)
                 self.assertEqual(self.router.requests.get(timeout=1)[3], body)

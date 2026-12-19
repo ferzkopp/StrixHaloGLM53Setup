@@ -25,9 +25,14 @@ start. It rates the request easy, medium or hard, and the recipe in
 
 | Decision | When | GLM `reasoning_effort` |
 |---|---|---|
-| `hard-max-effort` | complexity signal says `hard` | `max` |
-| `medium-high-effort` | complexity signal says `medium` (most coding-agent tasks) | `high` |
+| `hard-max-effort` | complexity signal says `hard`, or an earlier turn ran at `max` | `max` |
+| `medium-high-effort` | complexity signal says `medium` (most coding-agent tasks), or an earlier turn ran at `high` | `high` |
 | `default-low-effort` | `easy`, or no verdict | `low` |
+
+Effort only rises within a conversation: the normalizer sends the highest effort of the
+earlier turns as metadata `glm_effort_floor`, which the `effort-floor-*` signals match. GLM's
+template opens the prompt with the effort, so a lower effort would make llama-server process
+the whole conversation again ([Performance](performance.md#reasoning-effort-and-prompt-cache)).
 
 GLM has no image input. With an optional [vision model](vision.md), the normalizer
 replaces every image with a cached text description before routing, so requests with
@@ -43,11 +48,6 @@ images are routed and answered by GLM like any other; without one, images become
   from the routing text. GLM still receives the full request. Agent tool-call follow-ups
   keep the decision of their user turn.
 - `max` effort can reason for many minutes (64K output tokens take about 55 minutes).
-- GLM's own template puts the effort at the start of the prompt, so a different effort
-  than in the previous turn makes llama-server process the whole conversation again.
-  With `GLM_EFFORT_MARKER=turn`, the marker follows the last user message and the
-  normalizer adds each earlier turn's marker, so the prompt cache survives effort
-  changes ([Performance](performance.md#reasoning-effort-marker-and-prompt-cache)).
 - Preview a decision without generating an answer:
   `curl -s -X POST http://127.0.0.1:8898/api/v1/routing/preview -H 'Content-Type: application/json' -d '{"model":"vllm-sr/auto","messages":[{"role":"user","content":"Reply with OK."}]}'`
   (`routing_decision` and `signal_confidences` in the answer).

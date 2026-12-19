@@ -53,22 +53,19 @@ restart `glm53`. Setup reruns also install these files. Installations from befor
 need one setup rerun instead, which updates `gateway.env`, the gateway unit, the Grafana
 password and the state directories.
 
-## Update the inference service
+## Update the router configuration
 
-Changes to `glm53.service` or `chat-template.py` need the unit re-rendered and a model
-reload (about 75 s, and the prompt cache starts empty):
+Setup keeps an edited `gateway/router/config.yaml`, so install a changed
+`gateway/router-config.yaml` yourself after merging any local edits. The router reloads it
+within seconds; `/api/v1/config/hash` shows the active version:
 
 ```bash
-install -m 0644 chat-template.py glm53.service /data/glm53/
-grep -q '^GLM_EFFORT_MARKER=' /data/glm53/server.env ||
-  echo 'GLM_EFFORT_MARKER=start' >> /data/glm53/server.env
-/data/glm53/install-services.sh
-sudo -A systemctl restart glm53
-journalctl -u glm53 -b | grep 'Chat template'
+install -m 0644 gateway/router-config.yaml /data/glm53/gateway/router/config.yaml
+curl -s http://127.0.0.1:8898/api/v1/config/hash
 ```
 
-`GLM_EFFORT_MARKER` is described in
-[Performance](performance.md#reasoning-effort-marker-and-prompt-cache).
+The `effort-floor-*` signals and decisions in it work with the request normalizer's effort
+floor ([Performance](performance.md#reasoning-effort-and-prompt-cache)); update both together.
 
 ## Regression tests
 
