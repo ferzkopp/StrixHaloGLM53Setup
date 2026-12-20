@@ -217,7 +217,10 @@ every session without loading a skill: the model knows, for example, that the co
 size comes from `corpus-search` / `corpus_info` instead of guessing an operation name
 or listing all modules first (40K characters). The script replaces only the text
 between `<!-- vanta-modules:begin … -->` and `<!-- vanta-modules:end -->` and keeps
-your other instructions in that file. A trusted project's `.pi\APPEND_SYSTEM.md`
+your other instructions in that file. A good example of such content: the
+[agent routing rules](vanta.md#route-agent-work-through-modules) in the Vanta
+documentation — copy them here to route coding, research and creative work through
+the modules in every session. A trusted project's `.pi\APPEND_SYSTEM.md`
 replaces the user file, so copy the block there if a project has one. Use
 `-SkipSystemPrompt` to write only the catalog.
 

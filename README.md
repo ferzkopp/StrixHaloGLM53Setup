@@ -226,7 +226,7 @@ model, 16 GB-class models, gpt-oss-120b and frontier models.
 | [GitHub Copilot in VS Code](docs/vscode-copilot.md) | Custom endpoint setup, context limits, follow-up compatibility |
 | [Pi agent](docs/pi.md) | Local model and Vanta MCP configuration, skills and module catalog, prompt-cache warm-up, refresh procedure |
 | [Vision model](docs/vision.md) | Optional: a VantaMCPd vision-inference model on a CUDA GPU describes chat images for GLM |
-| [VantaMCPd](docs/vanta.md) | Optional cluster tools over MCP: why, modules, example prompts, setup, access, token rotation |
+| [VantaMCPd](docs/vanta.md) | Optional cluster tools over MCP: why, modules, agent routing rules, example prompts, setup, access, token rotation |
 | [Monitoring](docs/monitoring.md) | Grafana, Prometheus and Loki: dashboards, retention, access, log queries |
 | [Benchmarks](docs/benchmarks.md) | Running the suite, judge setup, full results and sources |
 | [Repository contents](docs/repository.md) | What is in git, what setup recreates, publishing notes |
